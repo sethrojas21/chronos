@@ -753,9 +753,16 @@ class TestWorkspaceSQLWorkflows:
         set_v("other", 2, 5)
         merge("other", "main")
 
+        # Checkpoint before the pull, so the pull can be rolled back.
+        invoke("checkpoint", "create", "before-pull", "--branch", "agent")
         assert invoke("branch", "rebase", "agent") is not None
         assert values("agent") == {1: 2, 2: 5}
         assert invoke("branch", "list") == ["agent", "main", "other"]
+        invoke("branch", "reset", "agent", "before-pull")
+        assert values("agent") == {1: 2, 2: 1}
+        result = invoke("branch", "rebase", "agent")
+        assert (result if atomic else result["app"])["target"] == "main", result
+        assert values("agent") == {1: 2, 2: 5}
         # Rows taken from main do not re-conflict when the agent edits them.
         set_v("agent", 2, 6)
         merge("agent", "main")

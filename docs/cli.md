@@ -114,6 +114,9 @@ new branch.
 `chronos branch rebase NAME [--onto BRANCH]` replays NAME's unmerged work on top
 of BRANCH (default `main`): NAME gets BRANCH's new work and later merges of NAME
 do not re-conflict on it. A real clash exits with status 1 and leaves NAME unchanged.
+The rebase runs against a temporary branch named `_rebase_NAME_<id>` and always
+deletes it; if a process dies mid-rebase, `branch list` shows it and
+`branch delete` removes it.
 
 ## Checked terminal demo
 

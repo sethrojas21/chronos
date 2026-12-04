@@ -1107,7 +1107,11 @@ class ChronosWorkspaceContext:
             self.continue_branch(branch_id, temp)
         finally:
             self.delete_branch(temp)
-        return result
+        # Report onto, not the temp branch the replay ran against.
+        if isinstance(result, dict):
+            return {name: dataclasses.replace(item, target=onto) if dataclasses.is_dataclass(item)
+                    and hasattr(item, "target") else item for name, item in result.items()}
+        return dataclasses.replace(result, target=onto)
 
     def reset_branch(self, branch_id: str, checkpoint: str) -> None:
         """Move branch_id back to a workspace checkpoint in place, keeping its name.

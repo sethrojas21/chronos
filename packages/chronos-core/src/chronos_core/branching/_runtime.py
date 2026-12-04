@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 from chronos_core.branching._common import *
@@ -1028,7 +1029,8 @@ class ChronosBranchContext:
             self.continue_branch(branch_id, temp)
         finally:
             self.delete_branch(temp)
-        return result
+        # Report onto, not the temp branch the replay ran against.
+        return dataclasses.replace(result, target=onto)
 
     def reset_branch(self, branch_id: str, checkpoint: str) -> None:
         """Move branch_id back to a checkpoint in place, keeping its name and metadata.

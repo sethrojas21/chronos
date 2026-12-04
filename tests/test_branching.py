@@ -4935,7 +4935,8 @@ def test_interval_rebase_branch_takes_onto_work_and_keeps_its_own(sql_backend: s
         _set_price(ctx, "other", "def", 21)
         assert ctx.merge_apply(source="other", target="main", keep_branch=True).applied == 1
 
-        ctx.rebase_branch("agent", "main")
+        result = ctx.rebase_branch("agent", "main")
+        assert (result.source, result.target, result.applied) == ("agent", "main", 1)
         assert _prices(ctx, "agent") == {"abc": 11, "def": 21, "ghi": 30}
         assert _prices(ctx, "main") == {"abc": 10, "def": 21, "ghi": 30}
         preview = ctx.merge_preview(source="main", target="agent")
@@ -4983,6 +4984,36 @@ def test_interval_rebase_branch_refuses_a_real_clash_and_leaves_the_branch(sql_b
         with pytest.raises(BranchingError, match="onto itself"):
             ctx.rebase_branch("agent", "agent")
         assert sorted(b.branch_id for b in ctx.list_branches()) == ["agent", "main", "other"]
+    finally:
+        ctx.close()
+
+
+def test_interval_reset_after_rebase_restores_the_checkpointed_branch(sql_backend: str) -> None:
+    # Checkpoint before a pull, pull, then roll back: the branch reads exactly
+    # what it read before, even after the rebase's temp branch is deleted and collected.
+    ctx = _rebase_context(sql_backend)
+    try:
+        ctx.create_branch("agent", from_branch="main", metadata={"agent": "a1"})
+        ctx.create_branch("other", from_branch="main")
+        _set_price(ctx, "agent", "abc", 11)
+        _set_price(ctx, "other", "def", 21)
+        assert ctx.merge_apply(source="other", target="main", keep_branch=True).applied == 1
+        before = _prices(ctx, "agent")
+        ctx.create_checkpoint("before-pull", branch="agent")
+
+        ctx.rebase_branch("agent", "main")
+        _set_price(ctx, "agent", "ghi", 33)
+        assert _prices(ctx, "agent") == {"abc": 11, "def": 21, "ghi": 33}
+        ctx.wait_for_background_work()
+
+        ctx.reset_branch("agent", "before-pull")
+        assert _prices(ctx, "agent") == before == {"abc": 11, "def": 20, "ghi": 30}
+        assert ctx.get_branch("agent").metadata == {"agent": "a1"}
+        assert _prices(ctx, "main") == {"abc": 10, "def": 21, "ghi": 30}
+        # The branch can pull and push again from there.
+        ctx.rebase_branch("agent", "main")
+        assert ctx.merge_apply(source="agent", target="main").applied == 1
+        assert _prices(ctx, "main") == {"abc": 11, "def": 21, "ghi": 30}
     finally:
         ctx.close()
 
