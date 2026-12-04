@@ -32,6 +32,11 @@ def reset_branch(workspace: ChronosWorkspaceContext, branch: str, checkpoint: st
     return workspace.reset_branch(branch, checkpoint)
 
 
+def rebase_branch(workspace: ChronosWorkspaceContext, branch: str, onto: str = "main") -> Any:
+    """Replay a branch's unmerged work on top of onto; returns the merge result."""
+    return workspace.rebase_branch(branch, onto)
+
+
 def update_branch_metadata(workspace: ChronosWorkspaceContext, store: str, name: str,
                            metadata: dict[str, Any]) -> Any:
     return workspace.stores[store].update_branch_metadata(name, metadata)

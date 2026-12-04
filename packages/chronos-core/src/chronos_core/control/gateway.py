@@ -176,6 +176,11 @@ def _reset_branch(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
     return lambda ws: operations.reset_branch(ws, branch, checkpoint)
 
 
+def _rebase_branch(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
+    branch, onto = _text(a, "branch"), _text(a, "onto", required=False, default="main")
+    return lambda ws: operations.rebase_branch(ws, branch, onto)
+
+
 def _create_checkpoint(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
     name, branch = _text(a, "name"), _text(a, "branch", required=False, default="main")
     metadata = _object(a, "metadata")
@@ -262,6 +267,7 @@ _OPERATIONS: dict[str, tuple[Callable[[Any, dict[str, Any]], Call], frozenset[st
     "list_branches": (_list_branches, frozenset({"store"}), 200, False),
     "update_branch_metadata": (_update_branch_metadata, frozenset({"store", "branch", "metadata"}), 200, False),
     "reset_branch": (_reset_branch, frozenset({"branch", "checkpoint"}), 200, False),
+    "rebase_branch": (_rebase_branch, frozenset({"branch", "onto"}), 200, True),
     "create_checkpoint": (_create_checkpoint, frozenset({"name", "branch", "metadata"}), 201, False),
     "list_checkpoints": (_list_checkpoints, frozenset({"store", "branch", "metadata_filter"}), 200, False),
     "diff": (_diff, frozenset({"left", "right"}), 200, True),

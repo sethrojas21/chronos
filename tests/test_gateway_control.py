@@ -86,6 +86,61 @@ def test_reset_branch_moves_a_branch_back_to_a_checkpoint(control: GatewayContro
     assert _call(control, "reset_branch", branch="feature") == (400, {"error": "checkpoint is required"})
 
 
+def test_rebase_branch_passes_arguments_to_the_operation(control: GatewayControl, monkeypatch) -> None:
+    calls: list[tuple[Any, ...]] = []
+
+    def record(workspace: Any, *args: Any) -> Any:
+        calls.append(args)
+        return {"app": {"applied": 1}}
+
+    monkeypatch.setattr(gateway_module.operations, "rebase_branch", record)
+    assert _call(control, "rebase_branch", branch="feature") == (200, {"app": {"applied": 1}})
+    assert _call(control, "rebase_branch", branch="feature", onto="dev")[0] == 200
+    assert calls == [("feature", "main"), ("feature", "dev")]
+    assert _call(control, "rebase_branch") == (400, {"error": "branch is required"})
+    assert _call(control, "rebase_branch", branch="feature", extra=1) == (
+        400, {"error": "unexpected arguments: extra"})
+
+
+def test_rebase_branch_pulls_main_into_a_long_lived_branch(tmp_path: Path) -> None:
+    # Merges need shared table structure (the native engine has no schema-branching merge).
+    control = _shared_control(tmp_path)
+    try:
+        call = partial(_call, control, workspace="shared")
+        assert call("apply_ddl", store="app", sql="CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT)")[0] == 200
+        workspace = control._open(control._workspaces["shared"])
+        app = workspace.stores["app"]
+        app.checkout("main").execute("INSERT INTO orders (id, state) VALUES (1, 'new'), (2, 'new'), (3, 'new')")
+        workspace.create_branch("agent")
+        workspace.create_branch("other")
+        states = lambda branch: {r["id"]: r["state"] for r in app.checkout(branch).query(  # noqa: E731
+            "SELECT id, state FROM orders")}
+        set_state = lambda branch, key, value: app.checkout(branch).execute(  # noqa: E731
+            "UPDATE orders SET state = :state WHERE id = :id", {"state": value, "id": key})
+
+        set_state("agent", 1, "agent")  # unmerged work
+        set_state("other", 2, "other")
+        assert call("merge_atomic", source="other", target="main", operation_id="o1")[1]["status"] == "committed"
+
+        status, _ = call("rebase_branch", branch="agent")
+        assert status == 200
+        assert states("agent") == {1: "agent", 2: "other", 3: "new"}
+        # Editing the pulled row merges back without a conflict.
+        set_state("agent", 2, "agent")
+        status, result = call("merge_atomic", source="agent", target="main", operation_id="a1")
+        assert status == 200 and (result["status"], result["selected"]) == ("committed", 2), result
+
+        # A real clash is refused and leaves the branch as it was.
+        set_state("agent", 3, "agent")
+        set_state("main", 3, "main")
+        status, body = call("rebase_branch", branch="agent")
+        assert status == 400 and "conflict" in body["error"], body
+        assert states("agent")[3] == "agent"
+        assert sorted(call("list_branches")[1]) == ["agent", "main", "other"]
+    finally:
+        control.close()
+
+
 def test_tables_and_indexes(control: GatewayControl) -> None:
     assert _call(control, "register_table", store="app", table="orders", primary_key="id") == (201, None)
     status, index = _call(control, "create_index", store="app", table="orders", columns=["state"])

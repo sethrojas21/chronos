@@ -353,14 +353,14 @@ class ControlServer::Impl {
         }
     }
 
-    // A branch reset or a keep-branch merge moves a branch's head in place;
+    // A branch reset, rebase or keep-branch merge moves a branch's head in place;
     // open SQL sessions on it then reopen (see postgres_server.cpp).
     void note_branch_moves(const std::string &workspace, const std::string &operation, const Json &arguments) {
         const auto text = [&](const char *key) -> std::string {
             const auto found = arguments.find(key);
             return found != arguments.end() && found->is_string() ? found->get<std::string>() : std::string();
         };
-        if (operation == "reset_branch" && !text("branch").empty()) {
+        if ((operation == "reset_branch" || operation == "rebase_branch") && !text("branch").empty()) {
             runtime.note_branch_moved(workspace, text("branch"));
             return;
         }
@@ -392,6 +392,10 @@ class ControlServer::Impl {
         } else if (resource == "branches" && parts.size() == 6 && parts[5] == "reset" &&
                    method == http::verb::post) {
             operation = "reset_branch";
+            path["branch"] = parts[4];
+        } else if (resource == "branches" && parts.size() == 6 && parts[5] == "rebase" &&
+                   method == http::verb::post) {
+            operation = "rebase_branch";
             path["branch"] = parts[4];
         } else if (resource == "checkpoints" && parts.size() == 4 && method == http::verb::post) {
             operation = "create_checkpoint";

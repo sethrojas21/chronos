@@ -322,6 +322,16 @@ def reset_branch(ctx: typer.Context, name: str, checkpoint: str) -> None:
         print_result(operations.reset_branch(workspace, name, checkpoint))
 
 
+@branch_app.command("rebase")
+def rebase_branch(
+    ctx: typer.Context, name: str,
+    onto: str = typer.Option("main", "--onto", help="Branch to rebase onto."),
+) -> None:
+    """Replay NAME's unmerged work on top of ONTO (default main), so it gets ONTO's new work and later merges don't re-conflict."""
+    with connect_workspace(ctx) as workspace:
+        print_result(operations.rebase_branch(workspace, name, onto))
+
+
 @branch_app.command("delete")
 def delete_branch(ctx: typer.Context, name: str) -> None:
     with connect_workspace(ctx) as workspace:

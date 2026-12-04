@@ -134,6 +134,14 @@ void check_versioning_routes(std::uint16_t port) {
     check(request(port, http::verb::get, base + "/branches/main/reset").result() ==
               http::status::not_found,
           "branch reset is POST only");
+    // Rebase takes the branch from the path; onto is optional.
+    auto rebase = request(port, http::verb::post, base + "/branches/main/rebase", {{"extra", true}});
+    check(rebase.result() == http::status::bad_request &&
+              body_of(rebase).at("error") == "unexpected arguments: extra",
+          "branch rebase passes body arguments: " + rebase.body());
+    check(request(port, http::verb::get, base + "/branches/main/rebase").result() ==
+              http::status::not_found,
+          "branch rebase is POST only");
     auto index = request(port, http::verb::post, base + "/tables/orders/indexes",
                          {{"store", "orders"}});
     check(index.result() == http::status::bad_request &&

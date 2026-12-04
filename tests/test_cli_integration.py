@@ -726,6 +726,49 @@ class TestWorkspaceSQLWorkflows:
         invoke("branch", "reset", "nobody", "good", ok=False)
         assert value("agent") == 3
 
+    @pytest.mark.parametrize("atomic", [False, True], ids=["coordinated", "atomic"])
+    def test_branch_rebase_pulls_main_into_a_long_lived_branch(
+        self, cli_database: DatabaseConfig, tmp_path: Path, atomic: bool,
+    ) -> None:
+        config = _workspace_config_file(tmp_path, cli_database, atomic=atomic)
+        invoke = partial(_invoke_workspace, config)
+        invoke("table", "create", "CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER)", "--store", "app")
+        invoke("table", "register", "items", "--primary-key", "id", "--store", "app")
+        invoke("execute", "INSERT INTO items (id, v) VALUES (1, 1), (2, 1)", "--store", "app")
+        set_v = lambda branch, row, value: invoke(  # noqa: E731
+            "execute", f"UPDATE items SET v = {value} WHERE id = {row}", "--store", "app", "--branch", branch)
+        values = lambda branch: {  # noqa: E731
+            row["id"]: row["v"] for row in invoke(
+                "query", "SELECT id, v FROM items", "--store", "app", "--branch", branch)}
+
+        def merge(source: str, target: str, *, ok: bool = True) -> Any:
+            if atomic:
+                return invoke("merge", "atomic-apply", source, target, "--operation-id",
+                              f"{source}-{target}-{uuid4()}", ok=ok)
+            return invoke("merge", "apply", source, target, ok=ok)
+
+        invoke("branch", "create", "agent")
+        invoke("branch", "create", "other")
+        set_v("agent", 1, 2)
+        set_v("other", 2, 5)
+        merge("other", "main")
+
+        assert invoke("branch", "rebase", "agent") is not None
+        assert values("agent") == {1: 2, 2: 5}
+        assert invoke("branch", "list") == ["agent", "main", "other"]
+        # Rows taken from main do not re-conflict when the agent edits them.
+        set_v("agent", 2, 6)
+        merge("agent", "main")
+        assert values("main") == {1: 2, 2: 6}
+
+        # A real clash refuses the rebase and leaves the agent unchanged.
+        set_v("agent", 1, 7)
+        set_v("main", 1, 8)
+        invoke("branch", "rebase", "agent", ok=False)
+        assert values("agent") == {1: 7, 2: 6}
+        assert invoke("branch", "list") == ["agent", "main", "other"]
+        invoke("branch", "rebase", "nobody", ok=False)
+
     def test_relational_sql_inputs_and_rollback(self, cli_database: DatabaseConfig, tmp_path: Path) -> None:
         config = _workspace_config_file(tmp_path, cli_database)
         invoke = partial(_invoke_workspace, config)

@@ -88,7 +88,7 @@ scope for each store. See the atomic SQL example below. Use
 split-data workspaces because the Python API's diff does not use merge scopes.
 See the filesystem sections below for OverlayFS and native ChronosFS setup.
 
-### Long-lived branches: repeated merges and reset
+### Long-lived branches: repeated merges, reset and rebase
 
 `merge apply` and `merge atomic-apply` accept `--keep-branch`. After the merge,
 the source branch continues from the merged target, keeping its name: it then
@@ -110,6 +110,10 @@ place: the branch keeps its name and metadata, the checkpoint stays readable, an
 work continues on the branch. An unknown branch or checkpoint exits with status 1.
 `branch create-from-checkpoint NAME CHECKPOINT` is unchanged and still creates a
 new branch.
+
+`chronos branch rebase NAME [--onto BRANCH]` replays NAME's unmerged work on top
+of BRANCH (default `main`): NAME gets BRANCH's new work and later merges of NAME
+do not re-conflict on it. A real clash exits with status 1 and leaves NAME unchanged.
 
 ## Checked terminal demo
 
