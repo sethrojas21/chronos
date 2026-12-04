@@ -4909,6 +4909,84 @@ def test_interval_keep_branch_merge_lets_a_long_lived_branch_merge_again(sql_bac
         ctx.close()
 
 
+def _rebase_context(sql_backend: str) -> ChronosBranchContext:
+    """Products abc (row a), def (row b) and ghi (row c) on main."""
+    ctx = _make_products_only_context(sql_backend, "interval")
+    ctx.checkout("main").execute("INSERT INTO products (sku, name, price) VALUES ('ghi', 'Gamma', 30)")
+    return ctx
+
+
+def _prices(ctx: ChronosBranchContext, branch: str) -> dict[str, int]:
+    rows = ctx.checkout(branch).query("SELECT sku, price FROM products")
+    return {row["sku"]: row["price"] for row in rows}
+
+
+def _set_price(ctx: ChronosBranchContext, branch: str, sku: str, value: int) -> None:
+    ctx.checkout(branch).execute(
+        "UPDATE products SET price = :price WHERE sku = :sku", {"sku": sku, "price": value})
+
+
+def test_interval_rebase_branch_takes_onto_work_and_keeps_its_own(sql_backend: str) -> None:
+    ctx = _rebase_context(sql_backend)
+    try:
+        ctx.create_branch("agent", from_branch="main")
+        ctx.create_branch("other", from_branch="main")
+        _set_price(ctx, "agent", "abc", 11)  # unmerged work on row a
+        _set_price(ctx, "other", "def", 21)
+        assert ctx.merge_apply(source="other", target="main", keep_branch=True).applied == 1
+
+        ctx.rebase_branch("agent", "main")
+        assert _prices(ctx, "agent") == {"abc": 11, "def": 21, "ghi": 30}
+        assert _prices(ctx, "main") == {"abc": 10, "def": 21, "ghi": 30}
+        preview = ctx.merge_preview(source="main", target="agent")
+        assert preview.changes == [] and preview.conflicts == []
+        assert sorted(b.branch_id for b in ctx.list_branches()) == ["agent", "main", "other"]
+
+        # Editing the row taken from main no longer clashes on the way back.
+        _set_price(ctx, "agent", "def", 22)
+        preview = ctx.merge_preview(source="agent", target="main")
+        assert preview.conflicts == [] and len(preview.changes) == 2
+        assert ctx.merge_apply(source="agent", target="main").applied == 2
+        assert _prices(ctx, "main") == {"abc": 11, "def": 22, "ghi": 30}
+    finally:
+        ctx.close()
+
+
+def test_interval_rebase_branch_twice_with_nothing_new_is_a_noop(sql_backend: str) -> None:
+    ctx = _rebase_context(sql_backend)
+    try:
+        ctx.create_branch("agent", from_branch="main")
+        _set_price(ctx, "agent", "abc", 11)
+        ctx.rebase_branch("agent", "main")
+        ctx.rebase_branch("agent", "main")
+        assert _prices(ctx, "agent") == {"abc": 11, "def": 20, "ghi": 30}
+        preview = ctx.merge_preview(source="main", target="agent")
+        assert preview.changes == [] and preview.conflicts == []
+        assert sorted(b.branch_id for b in ctx.list_branches()) == ["agent", "main"]
+    finally:
+        ctx.close()
+
+
+def test_interval_rebase_branch_refuses_a_real_clash_and_leaves_the_branch(sql_backend: str) -> None:
+    ctx = _rebase_context(sql_backend)
+    try:
+        ctx.create_branch("agent", from_branch="main")
+        ctx.create_branch("other", from_branch="main")
+        _set_price(ctx, "agent", "abc", 11)
+        _set_price(ctx, "agent", "ghi", 31)
+        _set_price(ctx, "other", "ghi", 32)
+        assert ctx.merge_apply(source="other", target="main", keep_branch=True).applied == 1
+
+        with pytest.raises(BranchingError, match="conflict"):
+            ctx.rebase_branch("agent", "main")
+        assert _prices(ctx, "agent") == {"abc": 11, "def": 20, "ghi": 31}
+        with pytest.raises(BranchingError, match="onto itself"):
+            ctx.rebase_branch("agent", "agent")
+        assert sorted(b.branch_id for b in ctx.list_branches()) == ["agent", "main", "other"]
+    finally:
+        ctx.close()
+
+
 def test_interval_reset_branch_moves_a_branch_back_to_a_checkpoint(sql_backend: str) -> None:
     ctx = _make_products_only_context(sql_backend, "interval")
     try:

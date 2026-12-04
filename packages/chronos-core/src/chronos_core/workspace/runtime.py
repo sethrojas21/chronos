@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -1085,6 +1086,28 @@ class ChronosWorkspaceContext:
         the keep_branch option of the merges.
         """
         self._move_branch(lambda target: target.continue_branch(branch_id, onto), "continue")
+
+    def rebase_branch(self, branch_id: str, onto: str = "main") -> Any:
+        """Replay branch_id's unmerged work on top of onto's current state, in every store.
+
+        Afterwards the branch reads onto's changes plus its own and merges into
+        onto again without re-conflicting. A real clash raises, and then the
+        branch is unchanged. Returns the merge result of the replay.
+        """
+        if branch_id == onto:
+            raise BranchingError(f"cannot rebase branch {branch_id} onto itself")
+        self._require_branch_moves("continue")
+        temp = f"_rebase_{branch_id}_{uuid.uuid4().hex[:8]}"
+        self.create_branch(temp, from_branch=onto)
+        try:
+            if self._atomic_control is not None:
+                result = self.merge_atomic(branch_id, temp, operation_id=f"rebase-{temp}")
+            else:
+                result = self.merge_apply(branch_id, temp)
+            self.continue_branch(branch_id, temp)
+        finally:
+            self.delete_branch(temp)
+        return result
 
     def reset_branch(self, branch_id: str, checkpoint: str) -> None:
         """Move branch_id back to a workspace checkpoint in place, keeping its name.

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from chronos_core.branching import ChronosBranchContext
+from chronos_core.branching import BranchingError, ChronosBranchContext
 from chronos_core.workspace import (
     ChronosWorkspaceContext,
     MergeSelection,
@@ -531,3 +531,65 @@ def test_checked_out_workspace_session_follows_live_branch_after_split(
         )
     finally:
         workspace.close()
+
+
+def _rebase_scenario(workspace: ChronosWorkspaceContext, first: ChronosBranchContext) -> None:
+    """Agent edits row a; main gains row b's change; rebase; then edit b and merge."""
+    first.checkout("main").upsert_rows(
+        "first_state", [{"id": "a", "value": "a0"}, {"id": "b", "value": "b0"}, {"id": "c", "value": "c0"}]
+    )
+    workspace.create_branch("agent", "main")
+    workspace.create_branch("other", "main")
+    first.checkout("agent").upsert_rows("first_state", [{"id": "a", "value": "a1"}])
+    first.checkout("other").upsert_rows("first_state", [{"id": "b", "value": "b1"}])
+    first.merge_apply(source="other", target="main")
+
+    def values(branch: str) -> dict[str, str]:
+        rows = first.checkout(branch).query("SELECT id, value FROM first_state")
+        return {row["id"]: row["value"] for row in rows}
+
+    workspace.rebase_branch("agent", "main")
+    assert values("agent") == {"a": "a1", "b": "b1", "c": "c0"}
+    assert "agent" in workspace.list_branches()
+    assert [name for name in workspace.list_branches() if name.startswith("_rebase_")] == []
+
+    first.checkout("agent").upsert_rows("first_state", [{"id": "b", "value": "b2"}])
+    preview = first.merge_preview(source="agent", target="main")
+    assert preview.conflicts == [] and len(preview.changes) == 2
+    first.merge_apply(source="agent", target="main")
+    assert values("main") == {"a": "a1", "b": "b2", "c": "c0"}
+
+    # A real clash refuses and leaves the branch alone.
+    first.checkout("agent").upsert_rows("first_state", [{"id": "c", "value": "c-agent"}])
+    first.checkout("main").upsert_rows("first_state", [{"id": "c", "value": "c-main"}])
+    with pytest.raises(BranchingError, match="conflict"):
+        workspace.rebase_branch("agent", "main")
+    assert values("agent")["c"] == "c-agent"
+    assert [name for name in workspace.list_branches() if name.startswith("_rebase_")] == []
+
+
+def test_rebase_branch_atomic_workspace(tmp_path: Path) -> None:
+    workspace, first, second, _ = _workspace(tmp_path)
+    try:
+        _rebase_scenario(workspace, first)
+    finally:
+        workspace.close()
+        first.close()
+        second.close()
+
+
+def test_rebase_branch_coordinated_workspace(tmp_path: Path) -> None:
+    first = ChronosBranchContext.connect(f"sqlite:///{tmp_path / 'one.sqlite'}")
+    first.db.execute("CREATE TABLE first_state (id TEXT PRIMARY KEY, value TEXT)")
+    first.db.commit()
+    first.register_table("first_state", ["id"])
+    second = ChronosBranchContext.connect(f"sqlite:///{tmp_path / 'two.sqlite'}")
+    second.db.execute("CREATE TABLE second_state (id TEXT PRIMARY KEY, value TEXT)")
+    second.db.commit()
+    second.register_table("second_state", ["id"])
+    workspace = ChronosWorkspaceContext(stores={"first": first, "second": second})
+    try:
+        _rebase_scenario(workspace, first)
+    finally:
+        first.close()
+        second.close()

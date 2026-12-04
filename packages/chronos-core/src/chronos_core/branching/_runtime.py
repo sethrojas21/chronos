@@ -1011,6 +1011,25 @@ class ChronosBranchContext:
         self._commit_autocommit()
         self._metadata_epoch += 1
 
+    def rebase_branch(self, branch_id: str, onto: str = "main") -> MergeResult:
+        """Replay branch_id's unmerged work on top of onto's current state.
+
+        Afterwards the branch reads onto's changes plus its own, and its merge
+        base with onto is onto's current state, so later merges do not
+        re-conflict on rows it took from onto. A real clash raises, and then
+        the branch is unchanged. Returns the merge result of the replay.
+        """
+        if branch_id == onto:
+            raise BranchingError(f"cannot rebase branch {branch_id} onto itself")
+        temp = f"_rebase_{branch_id}_{uuid.uuid4().hex[:8]}"
+        self.create_branch(temp, from_branch=onto)
+        try:
+            result = self._merge_apply(branch_id, temp)
+            self.continue_branch(branch_id, temp)
+        finally:
+            self.delete_branch(temp)
+        return result
+
     def reset_branch(self, branch_id: str, checkpoint: str) -> None:
         """Move branch_id back to a checkpoint in place, keeping its name and metadata.
 
