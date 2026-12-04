@@ -363,6 +363,14 @@ class _IntervalBackend(_SQLBranchBackend):
     def wait_for_async_schema_indexes(self) -> None:
         self._start_async_schema_indexes()
 
+    def _settle_sqlite_interval_gc(self) -> None:
+        # SQLite has one writer: a write transaction that starts while the
+        # background GC holds the write lock fails at once with "database is
+        # locked" (lock-upgrade deadlock, the busy timeout does not apply).
+        # Deletes still return at once; the next write waits for their GC.
+        if self.db.dialect == "sqlite":
+            self.wait_for_interval_gc()
+
     def wait_for_interval_gc(self) -> None:
         if not self._interval_gc_async:
             return
@@ -1089,6 +1097,7 @@ class _IntervalBackend(_SQLBranchBackend):
         started_native_tx = False
         try:
             if not self._native_branch_store.in_transaction():
+                self._settle_sqlite_interval_gc()
                 begin = getattr(native_session, "begin", None)
                 if callable(begin):
                     begin()
@@ -1463,6 +1472,7 @@ class _IntervalBackend(_SQLBranchBackend):
                     not self.db.in_transaction
                     and not self._native_branch_transaction_active
                 ):
+                    self._settle_sqlite_interval_gc()
                     self.db.begin()
                     started_db_tx = True
                 if not self._native_branch_store.in_transaction():
@@ -1517,6 +1527,7 @@ class _IntervalBackend(_SQLBranchBackend):
                 not self.db.in_transaction
                 and not self._native_branch_transaction_active
             ):
+                self._settle_sqlite_interval_gc()
                 self.db.begin()
                 started_db_tx = True
             try:
@@ -1600,6 +1611,7 @@ class _IntervalBackend(_SQLBranchBackend):
                 not self.db.in_transaction
                 and not self._native_branch_transaction_active
             ):
+                self._settle_sqlite_interval_gc()
                 self.db.begin()
                 started_db_tx = True
             if not self._native_branch_store.in_transaction():

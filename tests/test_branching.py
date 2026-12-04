@@ -3550,6 +3550,28 @@ def test_interval_postgres_delete_branch_gc_runs_in_background(
         ctx.close()
 
 
+def test_interval_sqlite_write_right_after_delete_waits_for_background_gc(tmp_path: Path) -> None:
+    # A write that starts while the background GC of a deleted branch holds
+    # SQLite's write lock used to fail at once with "database is locked".
+    for attempt in range(5):
+        ctx = ChronosBranchContext.connect(
+            f"sqlite:///{tmp_path / f'write-after-delete-{attempt}.sqlite'}", backend="interval")
+        try:
+            ctx.db.execute("CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT)")
+            ctx.db.commit()
+            ctx.register_table("items", ["id"])
+            ctx.checkout("main").upsert_rows("items", [{"id": "a", "value": "0"}])
+            ctx.create_branch("agent", from_branch="main")
+            ctx.checkout("agent").upsert_rows("items", [{"id": "a", "value": "1"}])
+            ctx.create_branch("scratch", from_branch="main")
+            ctx.delete_branch("scratch")
+            ctx.checkout("agent").upsert_rows("items", [{"id": "a", "value": "2"}])
+            ctx.checkout("agent").execute("UPDATE items SET value = :v WHERE id = :k", {"v": "3", "k": "a"})
+            assert ctx.checkout("agent").query("SELECT value FROM items WHERE id = :k", {"k": "a"}) == [{"value": "3"}]
+        finally:
+            ctx.close()
+
+
 def test_interval_sqlite_delete_branch_gc_runs_in_background(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
