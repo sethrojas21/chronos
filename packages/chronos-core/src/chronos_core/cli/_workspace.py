@@ -15,7 +15,9 @@ import typer
 from chronos_core.cli._config import (
     DatabaseConfig, QdrantConfig, WorkspaceConfig, WorkspaceConfigError, load_workspace_config, open_workspace,
 )
-from chronos_core.cli._terminal import MergePolicy, json_object_option, print_result, report_error
+from chronos_core.cli._terminal import (
+    MergePolicy, json_object_option, print_result, report_error, resolution_option,
+)
 from chronos_core.control import operations
 
 if TYPE_CHECKING:
@@ -322,14 +324,30 @@ def reset_branch(ctx: typer.Context, name: str, checkpoint: str) -> None:
         print_result(operations.reset_branch(workspace, name, checkpoint))
 
 
+def _merge_policy(policy: MergePolicy | None, resolution: Any) -> str | None:
+    return operations.default_policy(resolution) if policy is None else policy.api_value
+
+
+RESOLVE_HELP = 'Conflict choices as JSON: {"STORE": {"CONFLICT_ID": "source"|"target"}}, ids from merge preview.'
+RESOLVE_FILE_HELP = "Read the --resolve JSON from this file."
+
+
 @branch_app.command("rebase")
 def rebase_branch(
     ctx: typer.Context, name: str,
     onto: str = typer.Option("main", "--onto", help="Branch to rebase onto."),
+    policy: MergePolicy | None = typer.Option(None, "--policy"),
+    resolve: str | None = typer.Option(None, "--resolve", help=RESOLVE_HELP),
+    resolve_file: Path | None = typer.Option(None, "--resolve-file", help=RESOLVE_FILE_HELP),
 ) -> None:
     """Replay NAME's unmerged work on top of ONTO (default main), so it gets ONTO's new work and later merges don't re-conflict."""
+    resolution = resolution_option(resolve, resolve_file)
     with connect_workspace(ctx) as workspace:
-        print_result(operations.rebase_branch(workspace, name, onto))
+        print_result(operations.rebase_branch(
+            workspace, name, onto, resolution=operations.parse_resolution(workspace, resolution),
+            # Neither given: the API default, as rebase ran before it took a policy.
+            policy=None if policy is None and resolution is None else _merge_policy(policy, resolution),
+        ))
 
 
 @branch_app.command("delete")
@@ -374,10 +392,16 @@ def merge_preview(ctx: typer.Context, source: str, target: str,
 
 @merge_app.command("apply")
 def merge_apply(ctx: typer.Context, source: str, target: str,
-                policy: MergePolicy = typer.Option(MergePolicy.abort_on_conflict, "--policy"),
-                keep_branch: bool = typer.Option(False, "--keep-branch", help=KEEP_BRANCH_HELP)) -> None:
+                policy: MergePolicy | None = typer.Option(None, "--policy"),
+                keep_branch: bool = typer.Option(False, "--keep-branch", help=KEEP_BRANCH_HELP),
+                resolve: str | None = typer.Option(None, "--resolve", help=RESOLVE_HELP),
+                resolve_file: Path | None = typer.Option(None, "--resolve-file", help=RESOLVE_FILE_HELP)) -> None:
+    resolution = resolution_option(resolve, resolve_file)
     with connect_workspace(ctx) as workspace:
-        print_result(operations.merge_apply(workspace, source, target, policy.api_value, keep_branch))
+        print_result(operations.merge_apply(
+            workspace, source, target, _merge_policy(policy, resolution), keep_branch,
+            operations.parse_resolution(workspace, resolution),
+        ))
 
 
 @merge_app.command("atomic-preview")
@@ -392,13 +416,17 @@ def merge_atomic(
     ctx: typer.Context, source: str, target: str,
     operation_id: str = typer.Option(..., "--operation-id"),
     preview_token: str | None = typer.Option(None, "--preview-token"),
-    policy: MergePolicy = typer.Option(MergePolicy.abort_on_conflict, "--policy"),
+    policy: MergePolicy | None = typer.Option(None, "--policy"),
     keep_branch: bool = typer.Option(False, "--keep-branch", help=KEEP_BRANCH_HELP),
+    resolve: str | None = typer.Option(None, "--resolve", help=RESOLVE_HELP),
+    resolve_file: Path | None = typer.Option(None, "--resolve-file", help=RESOLVE_FILE_HELP),
 ) -> None:
+    resolution = resolution_option(resolve, resolve_file)
     with connect_workspace(ctx) as workspace:
         print_result(operations.merge_atomic(
             workspace, source, target, operation_id=operation_id, preview_token=preview_token,
-            policy=policy.api_value, keep_branch=keep_branch,
+            policy=_merge_policy(policy, resolution), keep_branch=keep_branch,
+            resolution=operations.parse_resolution(workspace, resolution),
         ))
 
 

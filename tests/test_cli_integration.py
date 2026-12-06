@@ -776,6 +776,90 @@ class TestWorkspaceSQLWorkflows:
         assert invoke("branch", "list") == ["agent", "main", "other"]
         invoke("branch", "rebase", "nobody", ok=False)
 
+    @pytest.mark.parametrize("atomic", [False, True], ids=["coordinated", "atomic"])
+    def test_merge_and_rebase_take_a_resolution_or_policy(
+        self, cli_database: DatabaseConfig, tmp_path: Path, atomic: bool,
+    ) -> None:
+        config = _workspace_config_file(tmp_path, cli_database, atomic=atomic)
+        invoke = partial(_invoke_workspace, config)
+        invoke("table", "create", "CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER)", "--store", "app")
+        invoke("table", "register", "items", "--primary-key", "id", "--store", "app")
+        invoke("execute", "INSERT INTO items (id, v) VALUES (1, 0), (2, 0)", "--store", "app")
+        set_v = lambda branch, row, value: invoke(  # noqa: E731
+            "execute", f"UPDATE items SET v = {value} WHERE id = {row}", "--store", "app", "--branch", branch)
+        values = lambda branch: {  # noqa: E731
+            row["id"]: row["v"] for row in invoke(
+                "query", "SELECT id, v FROM items", "--store", "app", "--branch", branch)}
+
+        def apply(source: str, target: str, *options: str, ok: bool = True) -> Any:
+            if atomic:
+                return invoke("merge", "atomic-apply", source, target, "--operation-id",
+                              f"{source}-{target}-{uuid4()}", *options, ok=ok)
+            return invoke("merge", "apply", source, target, *options, ok=ok)
+
+        def conflicts(source: str, target: str) -> dict[str, str]:
+            """Conflict ids by row id, from merge preview."""
+            preview = invoke("merge", "atomic-preview" if atomic else "preview", source, target)
+            preview = preview["stores"]["app"] if atomic else preview["app"]
+            return {conflict["key"]["id"] if isinstance(conflict["key"], dict) else conflict["key"]:
+                    conflict["conflict_id"] for conflict in preview["conflicts"]}
+
+        def diverge(name: str, branch_value: int, main_value: int) -> None:
+            """Branch name and main both change rows 1 and 2, to different values."""
+            invoke("branch", "create", name)
+            for row in (1, 2):
+                set_v(name, row, branch_value)
+                set_v("main", row, main_value)
+
+        # Take main's value for row 1 and the branch's for row 2.
+        diverge("agent", 1, 2)
+        ids = conflicts("agent", "main")
+        assert set(ids) == {1, 2}
+        choice = {"app": {ids[1]: "target", ids[2]: "source"}}
+        apply("agent", "main", "--resolve", json.dumps({"app": {ids[1]: "target"}}), ok=False)
+        apply("agent", "main", "--resolve", json.dumps({"app": {**choice["app"], "stale": "source"}}), ok=False)
+        apply("agent", "main", "--resolve", json.dumps({"nowhere": choice["app"]}), ok=False)
+        apply("agent", "main", "--resolve", json.dumps({"app": {ids[1]: 1}}), ok=False)
+        apply("agent", "main", ok=False)
+        assert values("main") == {1: 2, 2: 2}
+        resolution = tmp_path / "resolution.json"
+        resolution.write_text(json.dumps(choice))
+        apply("agent", "main", "--resolve-file", str(resolution))
+        assert values("main") == {1: 2, 2: 1}
+
+        # Policies settle every conflict one way; manual_review needs a resolution.
+        for policy, branch_value, main_value in (("target_wins", 3, 4), ("source_wins", 5, 6)):
+            diverge(policy, branch_value, main_value)
+            apply(policy, "main", ok=False)
+            apply(policy, "main", "--policy", "manual_review", ok=False)
+            assert values("main") == {1: main_value, 2: main_value}
+            apply(policy, "main", "--policy", policy)
+            wins = main_value if policy == "target_wins" else branch_value
+            assert values("main") == {1: wins, 2: wins}
+
+        # Rebase takes the same choices, then the branch merges into main cleanly.
+        diverge("worker", 7, 8)
+        ids = conflicts("worker", "main")
+        invoke("branch", "rebase", "worker", ok=False)
+        invoke("branch", "rebase", "worker", "--resolve", json.dumps({"app": {ids[1]: "target"}}), ok=False)
+        invoke("branch", "rebase", "worker", "--resolve", json.dumps({"app": {"stale": "target"}}), ok=False)
+        invoke("branch", "rebase", "worker", "--resolve", json.dumps({"nowhere": {}}), ok=False)
+        assert values("worker") == {1: 7, 2: 7}
+        invoke("branch", "rebase", "worker", "--resolve", json.dumps({"app": {ids[1]: "target", ids[2]: "source"}}))
+        assert values("worker") == {1: 8, 2: 7}
+        apply("worker", "main")
+        assert values("main") == {1: 8, 2: 7}
+
+        diverge("target-worker", 9, 10)
+        invoke("branch", "rebase", "target-worker", "--policy", "target_wins")
+        assert values("target-worker") == {1: 10, 2: 10}
+        apply("target-worker", "main")
+        diverge("source-worker", 11, 12)
+        invoke("branch", "rebase", "source-worker", "--policy", "source_wins")
+        assert values("source-worker") == {1: 11, 2: 11}
+        apply("source-worker", "main")
+        assert values("main") == {1: 11, 2: 11}
+
     def test_relational_sql_inputs_and_rollback(self, cli_database: DatabaseConfig, tmp_path: Path) -> None:
         config = _workspace_config_file(tmp_path, cli_database)
         invoke = partial(_invoke_workspace, config)

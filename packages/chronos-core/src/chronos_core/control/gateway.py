@@ -37,7 +37,8 @@ class ControlError(Exception):
 
 # Merge policies as the CLI accepts them; the CLI's default is abort_on_conflict.
 _POLICIES = {"api-default": None, "abort_on_conflict": "abort_on_conflict",
-             "snapshot_isolation": "snapshot_isolation"}
+             "snapshot_isolation": "snapshot_isolation", "source_wins": "source_wins",
+             "target_wins": "target_wins", "manual_review": "manual_review"}
 
 
 def _text(args: dict[str, Any], name: str, *, required: bool = True, default: str | None = None) -> Any:
@@ -89,8 +90,8 @@ def _flag(args: dict[str, Any], name: str) -> bool:
     return value
 
 
-def _policy(args: dict[str, Any]) -> str | None:
-    value = _text(args, "policy", required=False, default="abort_on_conflict")
+def _policy(args: dict[str, Any], resolution: Any = None) -> str | None:
+    value = _text(args, "policy", required=False, default=operations.default_policy(resolution))
     if value not in _POLICIES:
         raise ControlError(400, f"policy must be one of {', '.join(_POLICIES)}")
     return _POLICIES[value]
@@ -178,7 +179,11 @@ def _reset_branch(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
 
 def _rebase_branch(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
     branch, onto = _text(a, "branch"), _text(a, "onto", required=False, default="main")
-    return lambda ws: operations.rebase_branch(ws, branch, onto)
+    resolution = _object(a, "resolution")
+    # Neither given: the API default, as rebase ran before it took a policy.
+    policy = None if a.get("policy") is None and resolution is None else _policy(a, resolution)
+    return lambda ws: operations.rebase_branch(
+        ws, branch, onto, resolution=operations.parse_resolution(ws, resolution), policy=policy)
 
 
 def _create_checkpoint(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
@@ -206,18 +211,21 @@ def _merge(name: str) -> Callable[[WorkspaceConfig, dict[str, Any]], Call]:
 
 
 def _merge_apply(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
-    source, target, policy = _text(a, "source"), _text(a, "target"), _policy(a)
-    if _flag(a, "keep_branch"):
-        return lambda ws: operations.merge_apply(ws, source, target, policy, keep_branch=True)
-    return lambda ws: operations.merge_apply(ws, source, target, policy)
+    source, target, resolution = _text(a, "source"), _text(a, "target"), _object(a, "resolution")
+    policy = _policy(a, resolution)
+    options = {"keep_branch": True} if _flag(a, "keep_branch") else {}
+    return lambda ws: operations.merge_apply(
+        ws, source, target, policy, resolution=operations.parse_resolution(ws, resolution), **options)
 
 
 def _merge_atomic(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
-    source, target, policy = _text(a, "source"), _text(a, "target"), _policy(a)
+    source, target, resolution = _text(a, "source"), _text(a, "target"), _object(a, "resolution")
+    policy = _policy(a, resolution)
     operation_id, preview_token = _text(a, "operation_id"), _text(a, "preview_token", required=False)
     options = {"keep_branch": True} if _flag(a, "keep_branch") else {}
     return lambda ws: operations.merge_atomic(
-        ws, source, target, operation_id=operation_id, preview_token=preview_token, policy=policy, **options)
+        ws, source, target, operation_id=operation_id, preview_token=preview_token, policy=policy,
+        resolution=operations.parse_resolution(ws, resolution), **options)
 
 
 def _register_table(c: WorkspaceConfig, a: dict[str, Any]) -> Call:
@@ -267,15 +275,16 @@ _OPERATIONS: dict[str, tuple[Callable[[Any, dict[str, Any]], Call], frozenset[st
     "list_branches": (_list_branches, frozenset({"store"}), 200, False),
     "update_branch_metadata": (_update_branch_metadata, frozenset({"store", "branch", "metadata"}), 200, False),
     "reset_branch": (_reset_branch, frozenset({"branch", "checkpoint"}), 200, False),
-    "rebase_branch": (_rebase_branch, frozenset({"branch", "onto"}), 200, True),
+    "rebase_branch": (_rebase_branch, frozenset({"branch", "onto", "policy", "resolution"}), 200, True),
     "create_checkpoint": (_create_checkpoint, frozenset({"name", "branch", "metadata"}), 201, False),
     "list_checkpoints": (_list_checkpoints, frozenset({"store", "branch", "metadata_filter"}), 200, False),
     "diff": (_diff, frozenset({"left", "right"}), 200, True),
     "merge_preview": (_merge("merge_preview"), frozenset({"source", "target", "policy"}), 200, True),
-    "merge_apply": (_merge_apply, frozenset({"source", "target", "policy", "keep_branch"}), 200, True),
+    "merge_apply": (_merge_apply, frozenset({"source", "target", "policy", "keep_branch", "resolution"}), 200, True),
     "merge_atomic_preview": (_merge("merge_atomic_preview"), frozenset({"source", "target", "policy"}), 200, True),
     "merge_atomic": (
-        _merge_atomic, frozenset({"source", "target", "policy", "operation_id", "preview_token", "keep_branch"}),
+        _merge_atomic,
+        frozenset({"source", "target", "policy", "operation_id", "preview_token", "keep_branch", "resolution"}),
         200, True),
     "register_table": (
         _register_table, frozenset({"store", "table", "primary_key", "create_sql", "unique"}), 201, False),

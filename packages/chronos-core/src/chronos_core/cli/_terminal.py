@@ -18,6 +18,9 @@ class MergePolicy(str, Enum):
     api_default = "api-default"
     abort_on_conflict = "abort_on_conflict"
     snapshot_isolation = "snapshot_isolation"
+    source_wins = "source_wins"
+    target_wins = "target_wins"
+    manual_review = "manual_review"
 
     @property
     def api_value(self) -> str | None:
@@ -56,6 +59,18 @@ def json_object_option(value: str | None, param_hint: str) -> dict[str, Any] | N
     if not isinstance(result, dict):
         raise typer.BadParameter("Expected a JSON object.", param_hint=param_hint)
     return result
+
+
+def resolution_option(text: str | None, file: Path | None) -> dict[str, Any] | None:
+    """The merge resolution from --resolve JSON or --resolve-file, or None when neither is given."""
+    if text is not None and file is not None:
+        raise typer.BadParameter("Choose --resolve or --resolve-file, not both.")
+    if file is not None:
+        try:
+            text = file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise typer.BadParameter(f"Cannot read resolution file: {error}", param_hint="--resolve-file") from error
+    return json_object_option(text, "--resolve" if file is None else "--resolve-file")
 
 
 def decode_bytes(values: dict[str, Any], param_hint: str | None = None) -> dict[str, Any]:

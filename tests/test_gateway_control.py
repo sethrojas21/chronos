@@ -11,7 +11,7 @@ import pytest
 
 from chronos_core.control import gateway as gateway_module
 from chronos_core.control.gateway import GatewayControl
-from chronos_core.branching import UniqueViolationError
+from chronos_core.branching import MergeResolution, UniqueViolationError
 
 
 def _control(tmp_path: Path, **store: Any) -> GatewayControl:
@@ -89,14 +89,31 @@ def test_reset_branch_moves_a_branch_back_to_a_checkpoint(control: GatewayContro
 def test_rebase_branch_passes_arguments_to_the_operation(control: GatewayControl, monkeypatch) -> None:
     calls: list[tuple[Any, ...]] = []
 
-    def record(workspace: Any, *args: Any) -> Any:
-        calls.append(args)
+    def record(workspace: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append((*args, kwargs))
         return {"app": {"applied": 1}}
 
     monkeypatch.setattr(gateway_module.operations, "rebase_branch", record)
     assert _call(control, "rebase_branch", branch="feature") == (200, {"app": {"applied": 1}})
     assert _call(control, "rebase_branch", branch="feature", onto="dev")[0] == 200
-    assert calls == [("feature", "main"), ("feature", "dev")]
+    # A resolution (an object, or JSON text from a query parameter) defaults the policy to manual_review.
+    choices = {"app": {"abc": "source"}}
+    assert _call(control, "rebase_branch", branch="feature", resolution=choices)[0] == 200
+    assert _call(control, "rebase_branch", branch="feature", resolution=json.dumps(choices),
+                 policy="target_wins")[0] == 200
+    assert _call(control, "rebase_branch", branch="feature", policy="source_wins")[0] == 200
+    resolution = {"app": MergeResolution({"abc": "source"})}
+    assert calls == [
+        ("feature", "main", {"resolution": None, "policy": None}),
+        ("feature", "dev", {"resolution": None, "policy": None}),
+        ("feature", "main", {"resolution": resolution, "policy": "manual_review"}),
+        ("feature", "main", {"resolution": resolution, "policy": "target_wins"}),
+        ("feature", "main", {"resolution": None, "policy": "source_wins"}),
+    ]
+    for bad in ('[1]', '{"nowhere": {}}', {"app": {"abc": 1}}, {"app": ["abc"]}, "{"):
+        status, _ = _call(control, "rebase_branch", branch="feature", resolution=bad)
+        assert status == 400, bad
+    assert len(calls) == 5
     assert _call(control, "rebase_branch") == (400, {"error": "branch is required"})
     assert _call(control, "rebase_branch", branch="feature", extra=1) == (
         400, {"error": "unexpected arguments: extra"})
@@ -137,6 +154,63 @@ def test_rebase_branch_pulls_main_into_a_long_lived_branch(tmp_path: Path) -> No
         assert status == 400 and "conflict" in body["error"], body
         assert states("agent")[3] == "agent"
         assert sorted(call("list_branches")[1]) == ["agent", "main", "other"]
+    finally:
+        control.close()
+
+
+def test_merge_and_rebase_take_a_resolution_or_policy(tmp_path: Path) -> None:
+    control = _shared_control(tmp_path)
+    try:
+        call = partial(_call, control, workspace="shared")
+        assert call("apply_ddl", store="app", sql="CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT)")[0] == 200
+        workspace = control._open(control._workspaces["shared"])
+        app = workspace.stores["app"]
+        app.checkout("main").execute("INSERT INTO orders (id, state) VALUES (1, 'new'), (2, 'new')")
+        states = lambda branch: {r["id"]: r["state"] for r in app.checkout(branch).query(  # noqa: E731
+            "SELECT id, state FROM orders")}
+
+        def diverge(name: str, branch_state: str, main_state: str) -> dict[int, str]:
+            """Both the branch and main change rows 1 and 2; returns the conflict ids by row."""
+            workspace.create_branch(name)
+            for key in (1, 2):
+                app.checkout(name).execute("UPDATE orders SET state = :s WHERE id = :id", {"s": branch_state, "id": key})
+                app.checkout("main").execute("UPDATE orders SET state = :s WHERE id = :id", {"s": main_state, "id": key})
+            preview = call("merge_atomic_preview", source=name, target="main")[1]["stores"]["app"]
+            return {c["key"]["id"]: c["conflict_id"] for c in preview["conflicts"]}
+
+        ids = diverge("agent", "agent", "main")
+        assert set(ids) == {1, 2}
+        merge = partial(call, "merge_atomic", source="agent", target="main")
+        # Missing, stale, unknown-store and malformed resolutions refuse and change nothing.
+        for n, bad in enumerate([{"app": {ids[1]: "target"}}, {"app": {**{i: "source" for i in ids.values()}, "x": "source"}},
+                                 {"nowhere": {}}, {"app": {ids[1]: "target", ids[2]: 5}}]):
+            status, body = merge(operation_id=f"bad-{n}", resolution=bad)
+            assert status == 400, (bad, body)
+        assert merge(operation_id="bad-default")[0] == 400
+        assert states("main") == {1: "main", 2: "main"}
+        status, result = merge(operation_id="ok", resolution={"app": {ids[1]: "target", ids[2]: "source"}})
+        assert status == 200 and result["status"] == "committed", result
+        assert states("main") == {1: "main", 2: "agent"}
+
+        # Rebase takes the same choices (JSON text, as query parameters carry it), then merges cleanly.
+        ids = diverge("worker", "worker", "main2")
+        assert call("rebase_branch", branch="worker")[0] == 400
+        assert call("rebase_branch", branch="worker", resolution={"app": {ids[1]: "target"}})[0] == 400
+        assert states("worker") == {1: "worker", 2: "worker"}
+        resolution = json.dumps({"app": {ids[1]: "target", ids[2]: "source"}})
+        assert call("rebase_branch", branch="worker", resolution=resolution)[0] == 200
+        assert states("worker") == {1: "main2", 2: "worker"}
+        assert call("merge_atomic", source="worker", target="main", operation_id="w1")[1]["status"] == "committed"
+        assert states("main") == {1: "main2", 2: "worker"}
+
+        diverge("target-worker", "t-branch", "t-main")
+        assert call("rebase_branch", branch="target-worker", policy="target_wins")[0] == 200
+        assert states("target-worker") == {1: "t-main", 2: "t-main"}
+        diverge("source-worker", "s-branch", "s-main")
+        assert call("rebase_branch", branch="source-worker", policy="source_wins")[0] == 200
+        assert states("source-worker") == {1: "s-branch", 2: "s-branch"}
+        assert call("merge_atomic", source="source-worker", target="main", operation_id="s1",
+                    policy="target_wins")[1]["status"] == "committed"
     finally:
         control.close()
 
@@ -210,10 +284,29 @@ def test_merges_call_operations_with_cli_defaults(control: GatewayControl, monke
     assert _call(control, "merge_atomic", source="feature", target="main")[0] == 400
     assert calls == [
         ("merge_preview", ("feature", "main", "abort_on_conflict"), {}),
-        ("merge_apply", ("feature", "main", None), {}),
+        ("merge_apply", ("feature", "main", None), {"resolution": None}),
         ("merge_atomic_preview", ("feature", "main", "snapshot_isolation"), {}),
         ("merge_atomic", ("feature", "main"),
-         {"operation_id": "op-1", "preview_token": "t", "policy": "abort_on_conflict"}),
+         {"operation_id": "op-1", "preview_token": "t", "policy": "abort_on_conflict", "resolution": None}),
+    ]
+    # A resolution defaults the policy to manual_review; the new policies are accepted.
+    calls.clear()
+    choices = {"app": {"abc": "target"}}
+    _call(control, "merge_apply", source="feature", target="main", resolution=choices)
+    _call(control, "merge_atomic", source="feature", target="main", operation_id="op-2",
+          resolution=json.dumps(choices), policy="source_wins")
+    for policy in ("source_wins", "target_wins", "manual_review"):
+        _call(control, "merge_atomic_preview", source="feature", target="main", policy=policy)
+    assert _call(control, "merge_preview", source="feature", target="main", resolution=choices) == (
+        400, {"error": "unexpected arguments: resolution"})
+    resolution = {"app": MergeResolution({"abc": "target"})}
+    assert calls == [
+        ("merge_apply", ("feature", "main", "manual_review"), {"resolution": resolution}),
+        ("merge_atomic", ("feature", "main"), {"operation_id": "op-2", "preview_token": None,
+                                               "policy": "source_wins", "resolution": resolution}),
+        ("merge_atomic_preview", ("feature", "main", "source_wins"), {}),
+        ("merge_atomic_preview", ("feature", "main", "target_wins"), {}),
+        ("merge_atomic_preview", ("feature", "main", "manual_review"), {}),
     ]
 
 
@@ -239,11 +332,12 @@ def test_keep_branch_is_passed_only_when_requested(control: GatewayControl, monk
     assert _call(control, "merge_preview", source="agent", target="main", keep_branch=True) == (
         400, {"error": "unexpected arguments: keep_branch"})
     assert calls == [
-        ("merge_apply", ("agent", "main", "abort_on_conflict"), {"keep_branch": True}),
-        ("merge_apply", ("agent", "main", "abort_on_conflict"), {}),
-        ("merge_apply", ("agent", "main", "abort_on_conflict"), {"keep_branch": True}),
+        ("merge_apply", ("agent", "main", "abort_on_conflict"), {"resolution": None, "keep_branch": True}),
+        ("merge_apply", ("agent", "main", "abort_on_conflict"), {"resolution": None}),
+        ("merge_apply", ("agent", "main", "abort_on_conflict"), {"resolution": None, "keep_branch": True}),
         ("merge_atomic", ("agent", "main"),
-         {"operation_id": "op-1", "preview_token": None, "policy": "abort_on_conflict", "keep_branch": True}),
+         {"operation_id": "op-1", "preview_token": None, "policy": "abort_on_conflict", "resolution": None,
+          "keep_branch": True}),
     ]
 
 

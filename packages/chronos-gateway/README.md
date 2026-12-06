@@ -155,20 +155,24 @@ errors.
 | `GET .../branches` | `list_branches` (`branch list`) | `?store` for one store's records with metadata |
 | `PUT .../branches/{id}/metadata` | `update_branch_metadata` | `store`, `metadata` |
 | `POST .../branches/{id}/reset` | `reset_branch` (`branch reset`) | `checkpoint`; moves the branch back to it in place, keeping its name and metadata. SQL connections already open on that branch reopen at the reset state on their next statement; one inside a transaction gets SQLSTATE 40001 until it rolls back. Resets or keep-branch merges made outside this gateway (e.g. by the CLI) are not detected: reconnect after those |
-| `POST .../branches/{id}/rebase` | `rebase_branch` (`branch rebase`) | `onto` (default `main`); replays the branch's unmerged work on top of it in place; a clash fails and leaves the branch unchanged |
+| `POST .../branches/{id}/rebase` | `rebase_branch` (`branch rebase`) | `onto` (default `main`), `policy`, `resolution`; replays the branch's unmerged work on top of it in place; a clash fails and leaves the branch unchanged |
 | `POST .../checkpoints` | `create_checkpoint` (201) | `name`, `branch` (default `main`), `metadata` |
 | `GET .../checkpoints` | `list_checkpoints` | `?store`, `?branch`, `?metadata_filter` (JSON) |
 | `GET .../diff` | `diff` | `?left`, `?right` |
 | `POST .../merges/preview` | `merge_preview` | `source`, `target`, `policy` |
-| `POST .../merges/apply` | `merge_apply` | `source`, `target`, `policy`, `keep_branch` |
+| `POST .../merges/apply` | `merge_apply` | `source`, `target`, `policy`, `keep_branch`, `resolution` |
 | `POST .../merges/atomic-preview` | `merge_atomic_preview` | `source`, `target`, `policy` |
-| `POST .../merges/atomic-apply` | `merge_atomic` | `source`, `target`, `operation_id`, `preview_token`, `policy`, `keep_branch` |
+| `POST .../merges/atomic-apply` | `merge_atomic` | `source`, `target`, `operation_id`, `preview_token`, `policy`, `keep_branch`, `resolution` |
 | `POST .../tables` | `register_table` (201) | `store`, `table`, `primary_key`, optional `create_sql` (a CREATE TABLE run first, as `table create`) |
 | `GET .../tables/{table}` | `table_info` | `?store` |
 | `POST .../tables/{table}/indexes` | `create_index` (201) | `store`, `columns`, `name` |
 
 `.../` is `/v1/workspaces/{workspace}/`. `policy` is `abort_on_conflict` (the
-default, as in the CLI), `snapshot_isolation`, or `api-default`. `keep_branch`
+default, as in the CLI), `snapshot_isolation`, `source_wins`, `target_wins`, `manual_review`, or `api-default`.
+`resolution` (merge_apply, merge_atomic, rebase_branch; an object, or JSON text in a query
+parameter) is `{"<store>": {"<conflict_id>": "source"|"target"}}` with ids from `merge_preview`,
+and defaults `policy` to `manual_review`; a stale or missing id or an unknown store is a 400.
+`keep_branch`
 (default `false`, as `--keep-branch` in the CLI) continues the source from the
 merged target, so a long-lived branch can merge into it again. Each workspace
 opens on its first versioning request, with the table structure mode of its

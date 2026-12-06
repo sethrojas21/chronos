@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from chronos_core.branching import MergeResolution
     from chronos_core.workspace import ChronosWorkspaceContext
 
 
@@ -32,9 +33,36 @@ def reset_branch(workspace: ChronosWorkspaceContext, branch: str, checkpoint: st
     return workspace.reset_branch(branch, checkpoint)
 
 
-def rebase_branch(workspace: ChronosWorkspaceContext, branch: str, onto: str = "main") -> Any:
+def default_policy(resolution: Any) -> str:
+    """The policy for a merge that names none: manual_review when a resolution is given."""
+    return "abort_on_conflict" if resolution is None else "manual_review"
+
+
+def parse_resolution(workspace: ChronosWorkspaceContext, value: Any) -> dict[str, MergeResolution] | None:
+    """Turn {"<store>": {"<conflict_id>": "source"|"target"}} into per-store merge resolutions."""
+    from chronos_core.branching import BranchingError, MergeResolution
+
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise BranchingError("resolution must be an object keyed by store name")
+    known = set(workspace.stores) | ({"filesystem"} if workspace.filesystem is not None else set())
+    result: dict[str, MergeResolution] = {}
+    for store, choices in value.items():
+        if store not in known:
+            raise BranchingError(f"resolution names an unknown store: {store}")
+        if not isinstance(choices, dict) or not all(
+            isinstance(key, str) and isinstance(choice, str) for key, choice in choices.items()
+        ):
+            raise BranchingError(f"resolution for store {store} must map conflict ids to 'source' or 'target'")
+        result[store] = MergeResolution(dict(choices))
+    return result
+
+
+def rebase_branch(workspace: ChronosWorkspaceContext, branch: str, onto: str = "main", *,
+                  resolution: dict[str, MergeResolution] | None = None, policy: str | None = None) -> Any:
     """Replay a branch's unmerged work on top of onto; returns the merge result."""
-    return workspace.rebase_branch(branch, onto)
+    return workspace.rebase_branch(branch, onto, resolution=resolution, policy=policy)
 
 
 def update_branch_metadata(workspace: ChronosWorkspaceContext, store: str, name: str,
@@ -65,11 +93,11 @@ def merge_preview(workspace: ChronosWorkspaceContext, source: str, target: str, 
 
 
 def merge_apply(workspace: ChronosWorkspaceContext, source: str, target: str, policy: str | None,
-                keep_branch: bool = False) -> Any:
+                keep_branch: bool = False, resolution: dict[str, MergeResolution] | None = None) -> Any:
     """Merge source into target; keep_branch then continues source from the merged target."""
     if keep_branch:
-        return workspace.merge_apply(source, target, policy=policy, keep_branch=True)
-    return workspace.merge_apply(source, target, policy=policy)
+        return workspace.merge_apply(source, target, resolution, policy=policy, keep_branch=True)
+    return workspace.merge_apply(source, target, resolution, policy=policy)
 
 
 def merge_atomic_preview(workspace: ChronosWorkspaceContext, source: str, target: str,
@@ -79,11 +107,12 @@ def merge_atomic_preview(workspace: ChronosWorkspaceContext, source: str, target
 
 def merge_atomic(workspace: ChronosWorkspaceContext, source: str, target: str, *, operation_id: str,
                  preview_token: str | None = None, policy: str | None = None,
-                 keep_branch: bool = False) -> Any:
+                 keep_branch: bool = False, resolution: dict[str, MergeResolution] | None = None) -> Any:
     """Merge source into target atomically; keep_branch then continues source from the merged target."""
     options: dict[str, Any] = {"keep_branch": True} if keep_branch else {}
     return workspace.merge_atomic(
-        source, target, operation_id=operation_id, preview_token=preview_token, policy=policy, **options,
+        source, target, operation_id=operation_id, preview_token=preview_token, policy=policy,
+        resolution=resolution, **options,
     )
 
 

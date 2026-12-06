@@ -19,7 +19,7 @@ import typer
 from rich.text import Text
 from typer.testing import CliRunner
 
-from chronos_core.branching import BranchingError, ChronosBranchContext
+from chronos_core.branching import BranchingError, ChronosBranchContext, MergeResolution
 from chronos_core.cli import _workspace
 from chronos_core.cli._terminal import print_result
 from chronos_core.cli._config import (
@@ -416,23 +416,45 @@ class TestWorkspaceCommands:
          {"from_branch": "main", "metadata": {"owner": "agent"}}),
         (["branch", "create-from-checkpoint", "trial", "saved"], "create_branch_from_checkpoint", ("trial", "saved"), {}),
         (["branch", "reset", "trial", "saved"], "reset_branch", ("trial", "saved"), {}),
-        (["branch", "rebase", "trial"], "rebase_branch", ("trial", "main"), {}),
-        (["branch", "rebase", "trial", "--onto", "dev"], "rebase_branch", ("trial", "dev"), {}),
+        (["branch", "rebase", "trial"], "rebase_branch", ("trial", "main"), {"resolution": None, "policy": None}),
+        (["branch", "rebase", "trial", "--onto", "dev"], "rebase_branch", ("trial", "dev"),
+         {"resolution": None, "policy": None}),
+        (["branch", "rebase", "trial", "--policy", "target_wins"], "rebase_branch", ("trial", "main"),
+         {"resolution": None, "policy": "target_wins"}),
+        (["branch", "rebase", "trial", "--resolve", '{"app": {"abc": "source"}}'], "rebase_branch", ("trial", "main"),
+         {"resolution": {"app": MergeResolution({"abc": "source"})}, "policy": "manual_review"}),
+        (["branch", "rebase", "trial", "--resolve", '{"app": {"abc": "source"}}', "--policy", "source_wins"],
+         "rebase_branch", ("trial", "main"),
+         {"resolution": {"app": MergeResolution({"abc": "source"})}, "policy": "source_wins"}),
         (["branch", "delete", "trial"], "delete_branch", ("trial",), {}),
         (["checkpoint", "create", "saved", "--branch", "trial"], "create_checkpoint", ("saved",), {"branch": "trial", "metadata": None}),
         (["checkpoint", "create", "saved", "--metadata", '{"step":2}'], "create_checkpoint", ("saved",),
          {"branch": "main", "metadata": {"step": 2}}),
         (["diff", "main", "trial"], "diff", ("main", "trial"), {}),
         (["merge", "preview", "trial", "main"], "merge_preview", ("trial", "main"), {"policy": "abort_on_conflict"}),
-        (["merge", "apply", "trial", "main", "--policy", "snapshot_isolation"], "merge_apply", ("trial", "main"), {"policy": "snapshot_isolation"}),
+        (["merge", "apply", "trial", "main", "--policy", "snapshot_isolation"], "merge_apply", ("trial", "main", None),
+         {"policy": "snapshot_isolation"}),
+        (["merge", "apply", "trial", "main", "--policy", "source_wins"], "merge_apply", ("trial", "main", None),
+         {"policy": "source_wins"}),
+        (["merge", "apply", "trial", "main", "--resolve", '{"app": {"abc": "target"}, "other": {}}'], "merge_apply",
+         ("trial", "main", {"app": MergeResolution({"abc": "target"}), "other": MergeResolution()}),
+         {"policy": "manual_review"}),
+        (["merge", "atomic-apply", "trial", "main", "--operation-id", "m", "--resolve", '{"app": {"abc": "target"}}',
+          "--policy", "target_wins"], "merge_atomic", ("trial", "main"),
+         {"policy": "target_wins", "operation_id": "m", "preview_token": None,
+          "resolution": {"app": MergeResolution({"abc": "target"})}}),
+        (["merge", "preview", "trial", "main", "--policy", "manual_review"], "merge_preview", ("trial", "main"),
+         {"policy": "manual_review"}),
         (["merge", "atomic-preview", "trial", "main"], "merge_atomic_preview", ("trial", "main"), {"policy": "abort_on_conflict"}),
         (["merge", "atomic-apply", "trial", "main", "--operation-id", "merge-1", "--preview-token", "reviewed"],
-         "merge_atomic", ("trial", "main"), {"policy": "abort_on_conflict", "operation_id": "merge-1", "preview_token": "reviewed"}),
-        (["merge", "apply", "trial", "main", "--keep-branch"], "merge_apply", ("trial", "main"),
+         "merge_atomic", ("trial", "main"),
+         {"policy": "abort_on_conflict", "operation_id": "merge-1", "preview_token": "reviewed", "resolution": None}),
+        (["merge", "apply", "trial", "main", "--keep-branch"], "merge_apply", ("trial", "main", None),
          {"policy": "abort_on_conflict", "keep_branch": True}),
         (["merge", "atomic-apply", "trial", "main", "--operation-id", "merge-1", "--keep-branch"],
          "merge_atomic", ("trial", "main"),
-         {"policy": "abort_on_conflict", "operation_id": "merge-1", "preview_token": None, "keep_branch": True}),
+         {"policy": "abort_on_conflict", "operation_id": "merge-1", "preview_token": None, "resolution": None,
+          "keep_branch": True}),
     ])
     def test_workspace_forwarding(self, workspace_connection: MagicMock, args, method, expected_args, expected_kwargs) -> None:
         result = runner.invoke(app, [*args])
@@ -443,6 +465,20 @@ class TestWorkspaceCommands:
             assert json.loads(result.stdout) == ["main"]
         else:
             assert result.stdout == ""
+
+    @pytest.mark.parametrize("args", [
+        ["merge", "apply", "trial", "main", "--resolve", '{"nowhere": {}}'],
+        ["merge", "apply", "trial", "main", "--resolve", '{"app": {"abc": 1}}'],
+        ["merge", "atomic-apply", "trial", "main", "--operation-id", "m", "--resolve", '{"app": "source"}'],
+        ["branch", "rebase", "trial", "--resolve", '{"app": []}'],
+    ])
+    def test_bad_resolution_is_refused_before_the_operation(self, workspace_connection: MagicMock, args) -> None:
+        result = runner.invoke(app, [*args])
+        assert result.exit_code == 1, result.output
+        assert result.stdout == "" and "resolution" in result.stderr
+        for method in ("merge_apply", "merge_atomic", "rebase_branch"):
+            getattr(workspace_connection, method).assert_not_called()
+        workspace_connection.close.assert_called_once_with()
 
     def test_named_relational_commands(self, workspace_connection: MagicMock) -> None:
         workspace = workspace_connection
@@ -631,6 +667,10 @@ class TestWorkspaceCommands:
         ["qdrant", "collection", "list"],
         ["merge", "atomic-apply", "trial", "main"],
         ["merge", "apply", "trial", "main", "--policy", "unknown"],
+        ["merge", "apply", "trial", "main", "--resolve", "[]"],
+        ["merge", "apply", "trial", "main", "--resolve", "{"],
+        ["merge", "apply", "trial", "main", "--resolve", "{}", "--resolve-file", "missing.json"],
+        ["merge", "apply", "trial", "main", "--resolve-file", "missing.json"],
         ["branch", "create", "trial", "--metadata", "[]"],
         ["branch", "list", "--store", "missing"],
         ["branch", "update-metadata", "trial", '{"a":1}'],

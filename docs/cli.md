@@ -118,6 +118,31 @@ The rebase runs against a temporary branch named `_rebase_NAME_<id>` and always
 deletes it; if a process dies mid-rebase, `branch list` shows it and
 `branch delete` removes it.
 
+#### Resolving conflicts
+
+When the same row changed on both branches, `merge apply`, `merge atomic-apply`
+and `branch rebase` refuse by default. `merge preview SOURCE TARGET` (or
+`atomic-preview`) lists each conflict with a `conflict_id`, per store. Choose
+`"source"` or `"target"` for every conflict in a JSON object keyed by store name
+(`"filesystem"` for the filesystem), with `--resolve JSON` or `--resolve-file PATH`
+(not both):
+
+```bash
+chronos merge preview agent main      # note each conflicts[].conflict_id
+chronos merge apply agent main --resolve '{"app": {"3f2a...": "target", "9bd1...": "source"}}'
+chronos branch rebase agent --resolve-file resolution.json
+```
+
+Every conflict of a store needs a choice: a missing or stale id, an unknown store
+name, or any other choice than `source` or `target` exits with status 1 and
+changes nothing. A resolution implies `--policy manual_review`. Conflict ids do
+not depend on branch names, so ids from `merge preview agent main` also apply to
+`branch rebase agent`. `--policy` also takes `source_wins` and `target_wins`
+(settle every conflict that way, no resolution needed) and `manual_review`
+(requires `--resolve`); the default stays `abort_on_conflict`. `branch rebase`
+takes `--policy` as well. The gateway's `merge_apply`, `merge_atomic` and
+`rebase_branch` accept the same `resolution` and `policy`.
+
 ## Checked terminal demo
 
 After installation, run `bash examples/cli_workspace_demo.sh --help` from the

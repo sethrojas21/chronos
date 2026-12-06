@@ -1087,12 +1087,20 @@ class ChronosWorkspaceContext:
         """
         self._move_branch(lambda target: target.continue_branch(branch_id, onto), "continue")
 
-    def rebase_branch(self, branch_id: str, onto: str = "main") -> Any:
+    def rebase_branch(
+        self,
+        branch_id: str,
+        onto: str = "main",
+        *,
+        resolution: MergeResolution | dict[str, MergeResolution] | None = None,
+        policy: MergePolicyInput = None,
+    ) -> Any:
         """Replay branch_id's unmerged work on top of onto's current state, in every store.
 
         Afterwards the branch reads onto's changes plus its own and merges into
         onto again without re-conflicting. A real clash raises, and then the
-        branch is unchanged. Returns the merge result of the replay.
+        branch is unchanged. resolution and policy settle clashes as in merge_apply.
+        Returns the merge result of the replay.
         """
         if branch_id == onto:
             raise BranchingError(f"cannot rebase branch {branch_id} onto itself")
@@ -1101,9 +1109,10 @@ class ChronosWorkspaceContext:
         self.create_branch(temp, from_branch=onto)
         try:
             if self._atomic_control is not None:
-                result = self.merge_atomic(branch_id, temp, operation_id=f"rebase-{temp}")
+                result = self.merge_atomic(
+                    branch_id, temp, operation_id=f"rebase-{temp}", resolution=resolution, policy=policy)
             else:
-                result = self.merge_apply(branch_id, temp)
+                result = self.merge_apply(branch_id, temp, resolution, policy=policy)
             self.continue_branch(branch_id, temp)
         finally:
             self.delete_branch(temp)

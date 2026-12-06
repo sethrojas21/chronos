@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from chronos_core.branching import BranchingError, ChronosBranchContext
+from chronos_core.branching import BranchingError, ChronosBranchContext, MergeResolution
 from chronos_core.workspace import (
     ChronosWorkspaceContext,
     MergeSelection,
@@ -564,6 +564,25 @@ def _rebase_scenario(workspace: ChronosWorkspaceContext, first: ChronosBranchCon
     first.checkout("main").upsert_rows("first_state", [{"id": "c", "value": "c-main"}])
     with pytest.raises(BranchingError, match="conflict"):
         workspace.rebase_branch("agent", "main")
+    assert values("agent")["c"] == "c-agent"
+    assert [name for name in workspace.list_branches() if name.startswith("_rebase_")] == []
+
+    # A per-store resolution (conflict ids from a preview) settles the clash; a wrong one refuses.
+    conflicts = first.merge_preview(source="agent", target="main", policy="manual_review").conflicts
+    assert any(conflict.key == {"id": "c"} for conflict in conflicts)
+    choices = {conflict.conflict_id: "target" for conflict in conflicts if conflict.conflict_id is not None}
+    stale = {**choices, "stale": "target"}
+    for bad in ({}, {"first": MergeResolution({"stale": "target"})}, {"first": MergeResolution(stale)},
+                {"nowhere": MergeResolution()}):
+        with pytest.raises(BranchingError):
+            workspace.rebase_branch("agent", "main", resolution=bad, policy="manual_review")
+    assert values("agent")["c"] == "c-agent"
+    workspace.rebase_branch(
+        "agent", "main", resolution={"first": MergeResolution(choices)}, policy="manual_review")
+    assert values("agent")["c"] == "c-main"
+    first.checkout("agent").upsert_rows("first_state", [{"id": "c", "value": "c-agent"}])
+    first.checkout("main").upsert_rows("first_state", [{"id": "c", "value": "c-main2"}])
+    workspace.rebase_branch("agent", "main", policy="source_wins")
     assert values("agent")["c"] == "c-agent"
     assert [name for name in workspace.list_branches() if name.startswith("_rebase_")] == []
 
