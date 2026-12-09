@@ -154,7 +154,7 @@ errors.
 | --- | --- | --- |
 | `GET .../branches` | `list_branches` (`branch list`) | `?store` for one store's records with metadata |
 | `PUT .../branches/{id}/metadata` | `update_branch_metadata` | `store`, `metadata` |
-| `POST .../branches/{id}/reset` | `reset_branch` (`branch reset`) | `checkpoint`; moves the branch back to it in place, keeping its name and metadata. SQL connections already open on that branch reopen at the reset state on their next statement; one inside a transaction gets SQLSTATE 40001 until it rolls back. Resets or keep-branch merges made outside this gateway (e.g. by the CLI) are not detected: reconnect after those |
+| `POST .../branches/{id}/reset` | `reset_branch` (`branch reset`) | `checkpoint`; moves the branch back to it in place, keeping its name and metadata. SQL connections already open on that branch reopen at the reset state on their next statement; one inside a transaction gets SQLSTATE 40001 until it rolls back. Resets or merges made outside this gateway (e.g. by the CLI) are not detected: reconnect after those |
 | `POST .../branches/{id}/rebase` | `rebase_branch` (`branch rebase`) | `onto` (default `main`), `policy`, `resolution`; replays the branch's unmerged work on top of it in place; a clash fails and leaves the branch unchanged |
 | `POST .../checkpoints` | `create_checkpoint` (201) | `name`, `branch` (default `main`), `metadata` |
 | `GET .../checkpoints` | `list_checkpoints` | `?store`, `?branch`, `?metadata_filter` (JSON) |
@@ -166,6 +166,15 @@ errors.
 | `POST .../tables` | `register_table` (201) | `store`, `table`, `primary_key`, optional `create_sql` (a CREATE TABLE run first, as `table create`) |
 | `GET .../tables/{table}` | `table_info` | `?store` |
 | `POST .../tables/{table}/indexes` | `create_index` (201) | `store`, `columns`, `name` |
+
+A merge, branch delete, or other operation that moves a branch waits for the
+open SQL transactions on the branches it touches to end. On PostgreSQL it waits
+at most 30 seconds (`CHRONOS_SESSION_BARRIER_TIMEOUT_MS` changes that), then
+answers 409 with `chronos_session_barrier_timeout`; commit or roll back and
+retry. A client's `CREATE TABLE` inside such a transaction does not wait for
+that operation: it runs on a separate open copy of the workspace. A merge also
+moves its target branch, so SQL connections open on the target (outside a
+transaction) read the merged state on their next statement, as after a reset.
 
 `.../` is `/v1/workspaces/{workspace}/`. `policy` is `abort_on_conflict` (the
 default, as in the CLI), `snapshot_isolation`, `source_wins`, `target_wins`, `manual_review`, or `api-default`.
