@@ -238,6 +238,22 @@ int main() {
     run(client.get(), "COMMIT");
     check(merge("feature-2", false).status == 200, "the merge works once the transaction ended");
 
+    // 3. An open connection outside a transaction sees merges into its
+    // branch, with the source branch deleted or kept.
+    for (const bool keep : {false, true}) {
+        const std::string name = keep ? "feature-keep" : "feature-gone";
+        const std::string id = keep ? "k" : "g";
+        branch(name);
+        auto feature = connect(postgres_port, "worker", password, name);
+        run(feature.get(), "INSERT INTO items VALUES ('" + id + "', 'merged')");
+        const auto before = ids(client.get(), "items");
+        check(before.find(id) == std::string::npos, "the row is on the branch only");
+        check(merge(name, keep).status == 200, "merge " + name);
+        check(ids(client.get(), "items").find(id) != std::string::npos,
+              "an open connection on main sees the merge from " + name + ", read " +
+                  ids(client.get(), "items"));
+    }
+
     client.reset();  // the server stops only once its clients have left
     server.stop();
     control.stop();

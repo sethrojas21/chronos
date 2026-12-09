@@ -357,8 +357,9 @@ class ControlServer::Impl {
         }
     }
 
-    // A branch reset, rebase or keep-branch merge moves a branch's head in place;
-    // open SQL sessions on it then reopen (see postgres_server.cpp).
+    // A branch reset, rebase or merge moves a branch's head in place: the
+    // source of a keep-branch merge, and the target of every merge. Open SQL
+    // sessions on it then reopen (see postgres_server.cpp).
     void note_branch_moves(const std::string &workspace, const std::string &operation, const Json &arguments) {
         const auto text = [&](const char *key) -> std::string {
             const auto found = arguments.find(key);
@@ -373,6 +374,7 @@ class ControlServer::Impl {
             const bool kept = keep != arguments.end() &&
                 ((keep->is_boolean() && keep->get<bool>()) || (keep->is_string() && keep->get<std::string>() == "true"));
             if (kept && !text("source").empty()) runtime.note_branch_moved(workspace, text("source"));
+            if (!text("target").empty()) runtime.note_branch_moved(workspace, text("target"));
         }
     }
 
