@@ -322,6 +322,9 @@ def _status(error: BaseException) -> int:
         return error.status
     if isinstance(error, (BranchNotFoundError, TableNotRegisteredError)):
         return 404
+    if "chronos_session_barrier_timeout" in str(error):
+        # Open client transactions did not end in time; the caller may retry.
+        return 409
     if isinstance(error, RuntimeError):
         # The native engine reports its errors, missing branches included, as
         # RuntimeError, which the CLI also treats as an operation's failure.

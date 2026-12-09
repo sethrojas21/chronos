@@ -2,6 +2,9 @@
 // (the kind merges need), against PostgreSQL:
 //   * a client's CREATE TABLE inside its open transaction must not wait on a
 //     control operation that is itself waiting for that transaction to end;
+//   * a control operation that waits for open client transactions gives up
+//     after a bounded wait with a clear error, and works once they end;
+//   * an open connection outside a transaction sees a merge into its branch.
 // Set CHRONOS_GATEWAY_TEST_POSTGRES_DATA_URL and
 // CHRONOS_GATEWAY_TEST_POSTGRES_METADATA_URL (empty databases) to run it. It
 // also needs the chronos_core package for the embedded Python control.
@@ -147,6 +150,9 @@ int main() {
         std::cerr << "SKIP: set the CHRONOS_GATEWAY_TEST_POSTGRES_*_URL variables\n";
         return 77;
     }
+    // A short wait for the bounded-wait case below.
+    setenv("CHRONOS_SESSION_BARRIER_TIMEOUT_MS", "3000", 1);
+
     NativeBranchStore setup(data, metadata);
     setup.ensure(false);
     setup.execute_sql("CREATE TABLE items (id TEXT PRIMARY KEY, v TEXT)");
@@ -212,6 +218,25 @@ int main() {
     check(merged.status == 200, "the merge ends after the transaction: " + merged.body.dump());
     check(ids(connect(postgres_port, "worker", password, "main").get(), "items") == "f1,m1",
           "main holds both rows after the merge");
+
+    // 2. A transaction that never ends makes the merge give up after a
+    // bounded wait, with an error that says why; the retry then works.
+    branch("feature-2");
+    {
+        auto feature = connect(postgres_port, "worker", password, "feature-2");
+        run(feature.get(), "INSERT INTO items VALUES ('f2', 'feature')");
+    }
+    run(client.get(), "BEGIN");
+    run(client.get(), "INSERT INTO items VALUES ('m2', 'main')");
+    const auto started = std::chrono::steady_clock::now();
+    const auto refused = within(30s, "the bounded merge wait", [&] { return merge("feature-2", false); });
+    check(refused.status == 409 &&
+              refused.body.dump().find("chronos_session_barrier_timeout") != std::string::npos,
+          "a merge that cannot start reports the wait: " + std::to_string(refused.status) + " " +
+              refused.body.dump());
+    check(std::chrono::steady_clock::now() - started < 20s, "the wait is bounded");
+    run(client.get(), "COMMIT");
+    check(merge("feature-2", false).status == 200, "the merge works once the transaction ended");
 
     client.reset();  // the server stops only once its clients have left
     server.stop();

@@ -349,7 +349,11 @@ class ControlServer::Impl {
         } catch (const GatewayError &error) {
             return json_response(http::status::bad_request, {{"error", error.what()}});
         } catch (const std::exception &error) {
-            return json_response(http::status::bad_request, {{"error", error.what()}});
+            // A branch operation that waited for open client transactions and gave up.
+            const bool timed_out = std::string(error.what()).find("chronos_session_barrier_timeout") !=
+                std::string::npos;
+            return json_response(timed_out ? http::status::conflict : http::status::bad_request,
+                                 {{"error", error.what()}});
         }
     }
 
