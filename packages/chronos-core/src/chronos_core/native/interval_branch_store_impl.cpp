@@ -2332,7 +2332,11 @@
             child_id = ids[1];
             fork_base_id = ids[2];
         }
-        const cpp_int child_branch_point = fork_base_hi + (child_hi - fork_base_hi) / 2;
+        // Every row range either covers a whole segment or misses it, so any
+        // point in a segment reads the same rows.  Read at the left edge: a
+        // later merge carves to the right of the read point and keeps nearly
+        // the whole segment.
+        const cpp_int child_branch_point = fork_base_hi;
         const std::string now = current_timestamp_string();
         if (metadata_dialect() == "postgres") {
             auto rows = driver_->query(
@@ -2515,7 +2519,11 @@
                 next_lo = cpp_int_from_decimal(native_as_string(allocation[0][0]));
                 count = native_as_int(allocation[0][1]);
             }
-            const cpp_int child_width = (hi - next_lo) / (harmonic_reserve_ + count + 1);
+            // A reset abandons the branch's head, so it takes half of the
+            // checkpoint's free range; other children take harmonic shares.
+            const cpp_int child_width = replace_segment
+                ? cpp_int((hi - next_lo) / 2)
+                : cpp_int((hi - next_lo) / (harmonic_reserve_ + count + 1));
             if (child_width < 2) {
                 throw std::runtime_error("interval space exhausted for checkpoint branch");
             }
@@ -2539,7 +2547,7 @@
                     branch_id,
                     cpp_int_to_decimal(child_lo),
                     cpp_int_to_decimal(child_hi),
-                    cpp_int_to_decimal(child_lo + (child_hi - child_lo) / 2),
+                    cpp_int_to_decimal(child_lo),
                     now,
                 }
             );
@@ -4096,7 +4104,9 @@
             "mutable",
             cpp_int_to_decimal(split),
             cpp_int_to_decimal(hi),
-            cpp_int_to_decimal(split + (hi - split) / 2),
+            // Read at the left edge, as a fork does: a merge right after the
+            // checkpoint then keeps nearly the whole continuation.
+            cpp_int_to_decimal(split),
         };
         NativeDirectMergeSegment snapshot{
             ids[1],
@@ -4104,7 +4114,8 @@
             "checkpoint",
             cpp_int_to_decimal(lo),
             cpp_int_to_decimal(split),
-            cpp_int_to_decimal(lo + (split - lo) / 2),
+            // Children of the checkpoint are carved from lo + 1 upward.
+            cpp_int_to_decimal(lo),
         };
         return {continuation, snapshot};
     }
