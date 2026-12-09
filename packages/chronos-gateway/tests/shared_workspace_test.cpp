@@ -4,7 +4,8 @@
 //     control operation that is itself waiting for that transaction to end;
 //   * a control operation that waits for open client transactions gives up
 //     after a bounded wait with a clear error, and works once they end;
-//   * an open connection outside a transaction sees a merge into its branch.
+//   * an open connection outside a transaction sees a merge into its branch;
+//   * a statement that meets a merge publishing into its branch waits for it.
 // Set CHRONOS_GATEWAY_TEST_POSTGRES_DATA_URL and
 // CHRONOS_GATEWAY_TEST_POSTGRES_METADATA_URL (empty databases) to run it. It
 // also needs the chronos_core package for the embedded Python control.
@@ -252,6 +253,35 @@ int main() {
         check(ids(client.get(), "items").find(id) != std::string::npos,
               "an open connection on main sees the merge from " + name + ", read " +
                   ids(client.get(), "items"));
+    }
+
+    // 4. A statement that meets a merge publishing into its branch waits for
+    // it, as PostgreSQL would, instead of failing. The merge is stood in for by
+    // its marker row, which the engine checks and removes at the end.
+    {
+        Connection marker(PQconnectdb(metadata));
+        check(PQstatus(marker.get()) == CONNECTION_OK, PQerrorMessage(marker.get()));
+        run(marker.get(),
+            "INSERT INTO _chronos_branch_transaction_commits (merge_segment_id, continuation_segment_id, "
+            "target_branch_id, old_target_segment_id, participant_stores, created_at) "
+            "VALUES (900000, 900001, 'main', 1, '[]', 'now')");
+        auto writer = connect(postgres_port, "worker", password, "main");
+        const auto begun = std::chrono::steady_clock::now();
+        auto waiting = std::async(std::launch::async, [&] {
+            run(writer.get(), "BEGIN");
+            run(writer.get(), "INSERT INTO items VALUES ('w1', 'waited')");
+            run(writer.get(), "COMMIT");
+            return std::chrono::steady_clock::now() - begun;
+        });
+        std::this_thread::sleep_for(1s);
+        check(waiting.wait_for(0s) == std::future_status::timeout,
+              "a transaction start waits while a merge publishes into the branch");
+        run(marker.get(), "DELETE FROM _chronos_branch_transaction_commits WHERE merge_segment_id = 900000");
+        const auto waited = within(20s, "the waiting transaction", [&] { return waiting.get(); });
+        check(waited >= 1s, "the transaction waited for the merge");
+        check(ids(connect(postgres_port, "worker", password, "main").get(), "items").find("w1") !=
+                  std::string::npos,
+              "the write made after the wait is committed");
     }
 
     client.reset();  // the server stops only once its clients have left
