@@ -132,6 +132,18 @@ if(CHRONOS_GATEWAY_BUILD_TESTS)
       NAME chronos_gateway_control_tests
       COMMAND chronos_gateway_control_tests)
     add_executable(
+      chronos_gateway_shared_workspace_tests
+      tests/shared_workspace_test.cpp)
+    target_compile_features(chronos_gateway_shared_workspace_tests PRIVATE cxx_std_17)
+    target_link_libraries(
+      chronos_gateway_shared_workspace_tests
+      PRIVATE chronos_gateway_runtime PostgreSQL::PostgreSQL Boost::system nlohmann_json::nlohmann_json)
+    add_test(
+      NAME chronos_gateway_shared_workspace_tests
+      COMMAND chronos_gateway_shared_workspace_tests)
+    set_tests_properties(
+      chronos_gateway_shared_workspace_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_executable(
       chronos_gateway_filesystem_view_tests
       tests/filesystem_view_test.cpp)
     target_compile_features(chronos_gateway_filesystem_view_tests PRIVATE cxx_std_17)

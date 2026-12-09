@@ -354,7 +354,7 @@ def test_errors_are_redacted_and_internal_failures_are_500(tmp_path: Path, monke
 
     monkeypatch.setattr(gateway_module.operations, "diff", fail)
     monkeypatch.setattr(gateway_module.operations, "list_branches", crash)
-    monkeypatch.setattr(GatewayControl, "_open", staticmethod(lambda entry: None))
+    monkeypatch.setattr(GatewayControl, "_open", staticmethod(lambda entry, slot=None: None))
     status, body = _call(control, "diff", left="main", right="feature")
     assert status == 400 and body == {"error": "cannot reach <database>"}
     status, body = _call(control, "list_branches")
@@ -366,16 +366,16 @@ def test_workspace_opens_once_with_branch_local_schema(control: GatewayControl, 
     opened: list[bool] = []
     original = gateway_module.GatewayControl._open
 
-    def counting(entry: Any) -> Any:
-        if entry.context is None:
+    def counting(entry: Any, slot: Any = None) -> Any:
+        if (slot or entry.control).context is None:
             opened.append(True)
-        return original(entry)
+        return original(entry, slot)
 
     monkeypatch.setattr(GatewayControl, "_open", staticmethod(counting))
     _call(control, "list_branches")
     _call(control, "list_branches")
     assert opened == [True]
-    context = control._workspaces["local"].context
+    context = control._workspaces["local"].control.context
     assert context.stores["app"]._backend.enable_schema_branching is True
     assert context.atomic_merge_enabled
 
@@ -385,7 +385,7 @@ def test_arguments_are_checked_before_the_workspace_opens(tmp_path: Path) -> Non
         "data_url": "postgresql://user:secret@127.0.0.1:1/none"}}}}})
     assert _call(control, "list_branches", workspace="w", store="nope")[0] == 404
     assert _call(control, "diff", workspace="w", left="main")[0] == 400
-    assert control._workspaces["w"].context is None
+    assert control._workspaces["w"].control.context is None
 
 
 def test_multi_store_merges_need_merge_tables(tmp_path: Path) -> None:
@@ -434,7 +434,10 @@ def test_shared_structure_ddl_creates_and_registers_for_every_branch(tmp_path: P
         assert [(item["name"], item["columns"]) for item in info["indexes"]] == [("hb_note_name", ["name"])]
 
         # The table exists on every branch, including ones created before it.
+        # Client DDL ran on its own open workspace, apart from versioning calls.
         workspace = control._open(control._workspaces["shared"])
+        assert control._workspaces["shared"].ddl.context is not None
+        assert control._workspaces["shared"].ddl.context is not workspace
         workspace.create_branch("agent")
         workspace.stores["app"].checkout("agent").execute(
             "INSERT INTO hb_note (\"objectId\", name) VALUES ('n1', 'note')")
