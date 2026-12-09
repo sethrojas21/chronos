@@ -214,3 +214,44 @@ def test_allocator_rejects_invalid_reserve_order_and_harmonic_value() -> None:
             backend="interval",
             interval_harmonic_reserve=0,
         )
+
+
+# Today a merge into a branch right after a checkpoint of that branch cuts the
+# branch's live range in half, so a long-lived main runs out of interval space
+# after 34 such pull-request rounds on SQLite (63-bit coordinates) and 58
+# on PostgreSQL (NUMERIC(32,0)). This loop is the pattern a pull-request runner uses:
+# checkpoint main, merge the agent branch, checkpoint main again, and keep the
+# agent branch. It runs more than ten times past both exhaustion points.
+@pytest.mark.parametrize("engine", ["sqlite", "postgres"])
+def test_long_lived_main_survives_checkpointed_merges(tmp_path, engine) -> None:
+    if engine == "postgres":
+        from tests.test_branching import _postgres_dsn, _reset_postgres_schema
+
+        url = _postgres_dsn()
+        _reset_postgres_schema()
+        rounds = 600
+    else:
+        url = f"sqlite:///{tmp_path / 'long_lived.sqlite'}"
+        rounds = 350
+    ctx = ChronosBranchContext.connect(url, backend="interval")
+    try:
+        ctx.db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)")
+        ctx.db.commit()
+        ctx.register_table("items", ["id"])
+        start = _width(_current_segment(ctx, "main"))
+        ctx.create_branch("agent", from_branch="main")
+        for index in range(rounds):
+            with ctx.checkout("agent") as session:
+                session.execute(
+                    "INSERT INTO items VALUES (:id, 'x')", {"id": index}
+                )
+            ctx.create_checkpoint(f"before_{index}", branch="main")
+            ctx.merge_apply("agent", "main")
+            ctx.continue_branch("agent", "main")
+            ctx.create_checkpoint(f"after_{index}", branch="main")
+        assert ctx.db.execute("SELECT COUNT(*) FROM items").fetchone()[0] == rounds
+        # Checkpoints take harmonic shares, so main keeps about
+        # (q + 1) / (q + 2 * rounds + 1) of its range: a few digits at most.
+        assert _width(_current_segment(ctx, "main")) * 10**4 > start
+    finally:
+        ctx.close()
