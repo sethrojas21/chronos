@@ -249,7 +249,8 @@ def test_long_lived_main_survives_checkpointed_merges(tmp_path, engine) -> None:
             ctx.merge_apply("agent", "main")
             ctx.continue_branch("agent", "main")
             ctx.create_checkpoint(f"after_{index}", branch="main")
-        assert ctx.db.execute("SELECT COUNT(*) FROM items").fetchone()[0] == rounds
+        with ctx.checkout("main") as session:
+            assert session.query("SELECT COUNT(*) AS n FROM items") == [{"n": rounds}]
         # Checkpoints take harmonic shares, so main keeps about
         # (q + 1) / (q + 2 * rounds + 1) of its range: a few digits at most.
         assert _width(_current_segment(ctx, "main")) * 10**4 > start
