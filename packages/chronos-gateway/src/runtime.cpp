@@ -352,6 +352,29 @@ void GatewayRuntime::note_branch_moved(const std::string &workspace, const std::
     ++branch_generations_[branch_generation_key(workspace, branch)];
 }
 
+void GatewayRuntime::begin_branch_move(const std::string &workspace, const std::string &branch) {
+    std::lock_guard lock(branch_generations_mutex_);
+    ++branch_moves_in_flight_[branch_generation_key(workspace, branch)];
+}
+
+void GatewayRuntime::end_branch_move(const std::string &workspace, const std::string &branch) {
+    {
+        std::lock_guard lock(branch_generations_mutex_);
+        const auto found = branch_moves_in_flight_.find(branch_generation_key(workspace, branch));
+        if (found != branch_moves_in_flight_.end() && --found->second <= 0) branch_moves_in_flight_.erase(found);
+    }
+    branch_moves_settled_.notify_all();
+}
+
+void GatewayRuntime::wait_branch_moves(
+    const std::string &workspace,
+    const std::string &branch,
+    std::chrono::milliseconds limit) {
+    const auto key = branch_generation_key(workspace, branch);
+    std::unique_lock lock(branch_generations_mutex_);
+    branch_moves_settled_.wait_for(lock, limit, [&] { return branch_moves_in_flight_.count(key) == 0; });
+}
+
 std::unique_ptr<SqlBranchSession> GatewayRuntime::refresh_postgres(const SqlBranchSession &current) {
     auto target = workspace(current.workspace());
     auto opened = checkout_postgres(*target, current.store_alias(), current.branch(), current.access_grant());

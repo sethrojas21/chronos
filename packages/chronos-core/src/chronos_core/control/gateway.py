@@ -98,6 +98,19 @@ def _policy(args: dict[str, Any], resolution: Any = None) -> str | None:
 
 
 @dataclass
+class _Slot:
+    """One open workspace and the lock that serializes its users.
+
+    A context holds one connection per store and is not shared between
+    threads, so everything that uses it holds its lock.
+    """
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    resources: ExitStack | None = None
+    context: ChronosWorkspaceContext | None = None
+
+
+@dataclass
 class _Workspace:
     config: WorkspaceConfig
     urls: tuple[str, ...]
@@ -106,9 +119,14 @@ class _Workspace:
     merge_scoped: bool
     # Branch-local schema, as the gateway's native stores are opened.
     schema_branching: bool = True
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    resources: ExitStack | None = None
-    context: ChronosWorkspaceContext | None = None
+    # Versioning operations. A merge or reset may wait for open client
+    # transactions to end while it holds this slot.
+    control: _Slot = field(default_factory=_Slot)
+    # CREATE TABLE / CREATE INDEX from a client. It has a slot of its own: a
+    # client sends it inside an open transaction, and that transaction is
+    # exactly what a control operation holding the slot above may be waiting
+    # for. Sharing one slot would deadlock them.
+    ddl: _Slot = field(default_factory=_Slot)
 
 
 def _kind(url: str) -> str:
@@ -304,6 +322,9 @@ def _status(error: BaseException) -> int:
         return error.status
     if isinstance(error, (BranchNotFoundError, TableNotRegisteredError)):
         return 404
+    if "chronos_session_barrier_timeout" in str(error):
+        # Open client transactions did not end in time; the caller may retry.
+        return 409
     if isinstance(error, RuntimeError):
         # The native engine reports its errors, missing branches included, as
         # RuntimeError, which the CLI also treats as an operation's failure.
@@ -319,8 +340,10 @@ class GatewayControl:
 
     config: {"workspaces": {name: {"stores": {alias: {"data_url", "metadata_url",
     "merge_tables"?}}, "filesystem": {"data_url", "metadata_url"} | null}}}.
-    Each workspace opens on its first request and stays open; requests to one
-    workspace run one at a time.
+    Each workspace opens on its first request and stays open. Versioning
+    requests to one workspace run one at a time; so do the table creations
+    that SQL clients send (apply_ddl), on a separate open copy of the
+    workspace, so that neither waits for the other.
     """
 
     def __init__(self, config: str | dict[str, Any]):
@@ -359,8 +382,9 @@ class GatewayControl:
                 raise ControlError(
                     400, "diff and merge need merge_tables on every SQL store when a workspace has "
                     "several stores sharing one metadata plane")
-            with entry.lock:
-                result = run(self._open(entry))
+            slot = entry.ddl if request.get("operation") == "apply_ddl" else entry.control
+            with slot.lock:
+                result = run(self._open(entry, slot))
             body = json.dumps({"status": status, "body": result}, default=json_default,
                               ensure_ascii=False, allow_nan=False)
             return body
@@ -376,8 +400,9 @@ class GatewayControl:
             return json.dumps({"status": status, "body": body})
 
     @staticmethod
-    def _open(entry: _Workspace) -> ChronosWorkspaceContext:
-        if entry.context is None:
+    def _open(entry: _Workspace, slot: _Slot | None = None) -> ChronosWorkspaceContext:
+        slot = slot or entry.control
+        if slot.context is None:
             from chronos_core.cli._config import open_workspace
 
             resources = ExitStack()
@@ -386,13 +411,14 @@ class GatewayControl:
             except BaseException:
                 resources.close()
                 raise
-            entry.resources, entry.context = resources, context
-        return entry.context
+            slot.resources, slot.context = resources, context
+        return slot.context
 
     def close(self) -> None:
         """Close every open workspace."""
         for entry in self._workspaces.values():
-            with entry.lock:
-                resources, entry.resources, entry.context = entry.resources, None, None
-                if resources is not None:
-                    resources.close()
+            for slot in (entry.control, entry.ddl):
+                with slot.lock:
+                    resources, slot.resources, slot.context = slot.resources, None, None
+                    if resources is not None:
+                        resources.close()

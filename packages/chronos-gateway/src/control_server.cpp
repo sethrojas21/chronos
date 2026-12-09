@@ -349,28 +349,58 @@ class ControlServer::Impl {
         } catch (const GatewayError &error) {
             return json_response(http::status::bad_request, {{"error", error.what()}});
         } catch (const std::exception &error) {
-            return json_response(http::status::bad_request, {{"error", error.what()}});
+            // A branch operation that waited for open client transactions and gave up.
+            const bool timed_out = std::string(error.what()).find("chronos_session_barrier_timeout") !=
+                std::string::npos;
+            return json_response(timed_out ? http::status::conflict : http::status::bad_request,
+                                 {{"error", error.what()}});
         }
     }
 
-    // A branch reset, rebase or keep-branch merge moves a branch's head in place;
-    // open SQL sessions on it then reopen (see postgres_server.cpp).
-    void note_branch_moves(const std::string &workspace, const std::string &operation, const Json &arguments) {
+    // A branch reset, rebase or merge moves a branch's head in place: the
+    // branch of a reset or rebase, the source of a keep-branch merge, and the
+    // target of every merge. Open SQL sessions on it then reopen (see
+    // postgres_server.cpp).
+    static std::vector<std::string> moved_branches(const std::string &operation, const Json &arguments) {
         const auto text = [&](const char *key) -> std::string {
             const auto found = arguments.find(key);
             return found != arguments.end() && found->is_string() ? found->get<std::string>() : std::string();
         };
-        if ((operation == "reset_branch" || operation == "rebase_branch") && !text("branch").empty()) {
-            runtime.note_branch_moved(workspace, text("branch"));
-            return;
-        }
+        std::vector<std::string> branches;
+        const auto add = [&](const std::string &branch) { if (!branch.empty()) branches.push_back(branch); };
+        if (operation == "reset_branch" || operation == "rebase_branch") add(text("branch"));
         if (operation == "merge_apply" || operation == "merge_atomic") {
             const auto keep = arguments.find("keep_branch");
             const bool kept = keep != arguments.end() &&
                 ((keep->is_boolean() && keep->get<bool>()) || (keep->is_string() && keep->get<std::string>() == "true"));
-            if (kept && !text("source").empty()) runtime.note_branch_moved(workspace, text("source"));
+            if (kept) add(text("source"));
+            add(text("target"));
         }
+        return branches;
     }
+
+    // Holds the branches of a move as moving for as long as it lives (see
+    // GatewayRuntime::begin_branch_move).
+    class MoveBracket {
+      public:
+        MoveBracket(GatewayRuntime &runtime, std::string workspace, std::vector<std::string> branches)
+            : runtime_(runtime), workspace_(std::move(workspace)), branches_(std::move(branches)) {
+            for (const auto &branch : branches_) runtime_.begin_branch_move(workspace_, branch);
+        }
+        ~MoveBracket() {
+            for (const auto &branch : branches_) runtime_.end_branch_move(workspace_, branch);
+        }
+        MoveBracket(const MoveBracket &) = delete;
+        MoveBracket &operator=(const MoveBracket &) = delete;
+        void moved() const {
+            for (const auto &branch : branches_) runtime_.note_branch_moved(workspace_, branch);
+        }
+
+      private:
+        GatewayRuntime &runtime_;
+        std::string workspace_;
+        std::vector<std::string> branches_;
+    };
 
     // Versioning routes: each maps to one function of
     // chronos_core.control.operations, run in the embedded interpreter.
@@ -426,8 +456,9 @@ class ControlServer::Impl {
         if (!arguments.is_object()) throw GatewayError("request body must be a JSON object");
         arguments.update(query_arguments(query));
         arguments.update(path);
+        MoveBracket moving(runtime, parts[2], moved_branches(operation, arguments));
         const auto result = python.call(parts[2], operation, arguments.dump());
-        if (result.status >= 200 && result.status < 300) note_branch_moves(parts[2], operation, arguments);
+        if (result.status >= 200 && result.status < 300) moving.moved();
         http::response<http::string_body> response(static_cast<http::status>(result.status), 11);
         response.set(http::field::content_type, "application/json");
         response.set(http::field::cache_control, "no-store");

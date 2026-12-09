@@ -1777,6 +1777,45 @@
         ).count();
     }
 
+    // PostgreSQL: the longest a branch-management call waits for a lock that
+    // a barrier needs (an open session transaction's fence, a branch row). The
+    // wait ends with chronos_session_barrier_timeout instead of going on
+    // forever. CHRONOS_SESSION_BARRIER_TIMEOUT_MS overrides the 30 s default.
+    static std::int64_t session_barrier_timeout_ms() {
+        if (const char *text = std::getenv("CHRONOS_SESSION_BARRIER_TIMEOUT_MS")) {
+            char *end = nullptr;
+            const long long value = std::strtoll(text, &end, 10);
+            if (end != text && *end == '\0' && value > 0) return value;
+        }
+        return 30000;
+    }
+
+    void bound_session_barrier_waits() {
+        if (metadata_dialect() != "postgres") return;
+        driver_->execute(
+            "SET LOCAL lock_timeout = " + std::to_string(session_barrier_timeout_ms())
+        );
+    }
+
+    static bool is_lock_timeout(const std::exception &error) {
+        const std::string text = error.what();
+        return text.find("lock timeout") != std::string::npos ||
+               text.find("55P03") != std::string::npos;
+    }
+
+    static std::runtime_error session_barrier_timeout(
+        const std::vector<std::string> &roots,
+        const std::string &operation
+    ) {
+        std::string names;
+        for (const auto &root : roots) names += (names.empty() ? "" : ", ") + root;
+        return std::runtime_error(
+            "chronos_session_barrier_timeout: " + operation + " on " + names +
+            " waited " + std::to_string(session_barrier_timeout_ms() / 1000.0).substr(0, 4) +
+            " s for open transactions on the branch to end; commit or roll them back and retry"
+        );
+    }
+
     static std::string next_session_barrier_id(const std::string &operation) {
         static std::atomic<std::uint64_t> counter{1};
         const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -1848,6 +1887,7 @@
         NativeSessionBarrierGuard guard;
         guard.transaction_open = true;
         try {
+            bound_session_barrier_waits();
             guard.branches = session_barrier_branches(roots, include_descendants);
             lock_session_barrier_branches(guard.branches);
             const std::int64_t now_ms = session_epoch_now_ms();
@@ -1926,6 +1966,7 @@
             if (metadata_dialect() == "postgres") {
                 driver_->execute("BEGIN");
                 guard.transaction_open = true;
+                bound_session_barrier_waits();
                 // Wait for every session's shared advisory fence before
                 // taking branch-row locks.  A session can still be finishing
                 // a write that holds one of those rows; taking the row lock
@@ -1968,6 +2009,10 @@
             guard.transaction_open = true;
             lock_session_barrier_branches(guard.branches);
             return guard;
+        } catch (const std::exception &error) {
+            abort_session_barrier(guard);
+            if (is_lock_timeout(error)) throw session_barrier_timeout(roots, operation);
+            throw;
         } catch (...) {
             abort_session_barrier(guard);
             throw;
@@ -1984,6 +2029,7 @@
         driver_->execute("BEGIN");
         guard.transaction_open = true;
         try {
+            bound_session_barrier_waits();
             auto rows = driver_->query(
                 "SELECT parent.parent_branch_id, parent.child_count, "
                 "       NOT EXISTS ("
@@ -2010,11 +2056,12 @@
             }
             driver_->execute("ROLLBACK");
             guard.transaction_open = false;
-        } catch (...) {
+        } catch (const std::exception &error) {
             if (guard.transaction_open && driver_->in_transaction()) {
                 try { driver_->execute("ROLLBACK"); } catch (...) {}
                 guard.transaction_open = false;
             }
+            if (is_lock_timeout(error)) throw session_barrier_timeout({branch_id}, "delete");
             throw;
         }
         return begin_session_barrier({branch_id}, "delete", true);

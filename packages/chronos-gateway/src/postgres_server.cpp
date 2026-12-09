@@ -9,6 +9,8 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iterator>
@@ -632,6 +634,33 @@ struct Execution {
 // workspace and returns the command tag.
 using SharedDdl = std::function<std::string(const std::string &sql)>;
 
+// A merge that is publishing into a branch (or out of it) holds the branch for
+// a moment: a statement that meets it outside a transaction fails at once with
+// chronos_branch_transaction_in_progress, before it ran. PostgreSQL would make
+// the statement wait, so the gateway waits and tries again, up to
+// CHRONOS_GATEWAY_BRANCH_WAIT_MS (default 30 s), and then gives the error.
+// Inside a transaction there is nothing to wait for: a merge cannot start
+// while the transaction is open (the session barrier), so a failure is real.
+template <typename Call>
+auto wait_while_branch_publishes(chronos::native::NativeBranchSession &session, Call &&call) {
+    std::chrono::milliseconds limit{30000};
+    if (const char *text = std::getenv("CHRONOS_GATEWAY_BRANCH_WAIT_MS")) {
+        const long long value = std::atoll(text);
+        if (value > 0) limit = std::chrono::milliseconds(value);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (auto pause = std::chrono::milliseconds(2);; pause = std::min(pause * 2, std::chrono::milliseconds(50))) {
+        try {
+            return call();
+        } catch (const std::exception &error) {
+            const bool publishing =
+                std::string(error.what()).find("chronos_branch_transaction_in_progress") != std::string::npos;
+            if (!publishing || session.in_transaction() || std::chrono::steady_clock::now() >= deadline) throw;
+        }
+        std::this_thread::sleep_for(pause);
+    }
+}
+
 // Replaces the connection's branch session with one on another branch;
 // nullopt returns to the branch chosen at login. The current session is gone
 // when it returns.
@@ -690,7 +719,7 @@ Execution execute_sql(SqlBranchSession &branch_session, const std::string &sql,
             "only CREATE TABLE and CREATE INDEX are accepted, for every branch");
     }
     if (keyword == "begin" || keyword == "start") {
-        session.begin();
+        wait_while_branch_publishes(session, [&] { session.begin(); return 0; });
         return {false, {}, "BEGIN"};
     }
     if (keyword == "commit" || keyword == "end") {
@@ -722,9 +751,13 @@ Execution execute_sql(SqlBranchSession &branch_session, const std::string &sql,
         return {true, std::move(result), {}};
     }
     if (keyword == "select" || keyword == "with") {
-        return {true, session.query(for_connection(branch_session, sql), params), {}};
+        return {true, wait_while_branch_publishes(session, [&] {
+                    return session.query(for_connection(branch_session, sql), params);
+                }), {}};
     }
-    const auto affected = session.execute(for_connection(branch_session, sql), params);
+    const auto affected = wait_while_branch_publishes(session, [&] {
+        return session.execute(for_connection(branch_session, sql), params);
+    });
     std::string command = keyword;
     std::transform(command.begin(), command.end(), command.begin(), [](unsigned char c) {
         return static_cast<char>(std::toupper(c));
@@ -910,6 +943,12 @@ class PostgresServer::Impl {
             // reopens at the current state; inside one the transaction must
             // end first, so other statements fail with a retryable error.
             const auto follow_branch_moves = [this, &branch_session](const std::string &keyword) {
+                // A transaction does not start while a control operation is
+                // moving its branch; it starts on the state the move leaves.
+                if ((keyword == "begin" || keyword == "start") && !branch_session->session().in_transaction()) {
+                    runtime.wait_branch_moves(branch_session->workspace(), branch_session->branch(),
+                                              std::chrono::seconds(30));
+                }
                 if (runtime.branch_generation(branch_session->workspace(), branch_session->branch()) ==
                     branch_session->branch_generation()) {
                     return;
