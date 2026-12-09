@@ -943,6 +943,12 @@ class PostgresServer::Impl {
             // reopens at the current state; inside one the transaction must
             // end first, so other statements fail with a retryable error.
             const auto follow_branch_moves = [this, &branch_session](const std::string &keyword) {
+                // A transaction does not start while a control operation is
+                // moving its branch; it starts on the state the move leaves.
+                if ((keyword == "begin" || keyword == "start") && !branch_session->session().in_transaction()) {
+                    runtime.wait_branch_moves(branch_session->workspace(), branch_session->branch(),
+                                              std::chrono::seconds(30));
+                }
                 if (runtime.branch_generation(branch_session->workspace(), branch_session->branch()) ==
                     branch_session->branch_generation()) {
                     return;

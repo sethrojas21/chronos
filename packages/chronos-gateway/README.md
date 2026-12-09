@@ -175,7 +175,8 @@ retry. A client's `CREATE TABLE` inside such a transaction does not wait for
 that operation: it runs on a separate open copy of the workspace. A statement that meets a merge
 publishing into its branch (outside a transaction) waits for it, up to 30 seconds
 (`CHRONOS_GATEWAY_BRANCH_WAIT_MS`), as PostgreSQL would, instead of failing with
-`chronos_branch_transaction_in_progress`. A merge also
+`chronos_branch_transaction_in_progress`. A transaction that would start while a reset, rebase, or merge is moving
+its branch waits for the move, then starts on the state it left. A merge also
 moves its target branch, so SQL connections open on the target (outside a
 transaction) read the merged state on their next statement, as after a reset.
 

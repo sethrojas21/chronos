@@ -5,7 +5,8 @@
 //   * a control operation that waits for open client transactions gives up
 //     after a bounded wait with a clear error, and works once they end;
 //   * an open connection outside a transaction sees a merge into its branch;
-//   * a statement that meets a merge publishing into its branch waits for it.
+//   * a statement that meets a merge publishing into its branch waits for it;
+//   * a transaction that starts while its branch is being moved waits for it.
 // Set CHRONOS_GATEWAY_TEST_POSTGRES_DATA_URL and
 // CHRONOS_GATEWAY_TEST_POSTGRES_METADATA_URL (empty databases) to run it. It
 // also needs the chronos_core package for the embedded Python control.
@@ -282,6 +283,26 @@ int main() {
         check(ids(connect(postgres_port, "worker", password, "main").get(), "items").find("w1") !=
                   std::string::npos,
               "the write made after the wait is committed");
+    }
+
+    // 5. A transaction that starts while a control operation is moving its
+    // branch waits for the move to be recorded, and then runs on the state the
+    // move left: it is not told that the branch moved under it (SQLSTATE 40001).
+    {
+        auto reader = connect(postgres_port, "worker", password, "main");
+        run(reader.get(), "SELECT 1");
+        runtime.begin_branch_move("shared", "main");
+        auto starting = std::async(std::launch::async, [&] {
+            run(reader.get(), "BEGIN");
+            run(reader.get(), "SELECT count(*) FROM items");
+            run(reader.get(), "COMMIT");
+            return 0;
+        });
+        std::this_thread::sleep_for(500ms);
+        check(starting.wait_for(0s) == std::future_status::timeout, "a transaction start waits for a move");
+        runtime.note_branch_moved("shared", "main");
+        runtime.end_branch_move("shared", "main");
+        within(20s, "the transaction after a move", [&] { return starting.get(); });
     }
 
     client.reset();  // the server stops only once its clients have left

@@ -6,6 +6,7 @@
 #include "interval_data_plane.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -189,6 +190,16 @@ class GatewayRuntime {
     // reads the branch's earlier state and must be reopened.
     std::uint64_t branch_generation(const std::string &workspace, const std::string &branch) const;
     void note_branch_moved(const std::string &workspace, const std::string &branch);
+    // A control operation that moves a branch (reset, rebase, merge) brackets
+    // its work with these. The move is recorded (note_branch_moved) before the
+    // end, and a SQL transaction that would start on the branch in between
+    // waits (wait_branch_moves): otherwise it could start on the new state
+    // after the engine let it, and then meet the move's record as if the move
+    // had happened under it.
+    void begin_branch_move(const std::string &workspace, const std::string &branch);
+    void end_branch_move(const std::string &workspace, const std::string &branch);
+    void wait_branch_moves(const std::string &workspace, const std::string &branch,
+                           std::chrono::milliseconds limit);
     // The same branch reopened at its current state, keeping the session's
     // login, permissions, and search_path.
     std::unique_ptr<SqlBranchSession> refresh_postgres(const SqlBranchSession &current);
@@ -235,6 +246,8 @@ class GatewayRuntime {
     std::unordered_map<std::string, std::shared_ptr<Workspace>> workspaces_;
     mutable std::mutex branch_generations_mutex_;
     std::unordered_map<std::string, std::uint64_t> branch_generations_;
+    std::unordered_map<std::string, int> branch_moves_in_flight_;
+    std::condition_variable branch_moves_settled_;
 };
 
 } // namespace chronos::gateway
