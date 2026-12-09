@@ -6,7 +6,8 @@
 //     after a bounded wait with a clear error, and works once they end;
 //   * an open connection outside a transaction sees a merge into its branch;
 //   * a statement that meets a merge publishing into its branch waits for it;
-//   * a transaction that starts while its branch is being moved waits for it.
+//   * a transaction that starts while its branch is being moved waits for it;
+//   * diff sees a table that a client created after the control workspace opened.
 // Set CHRONOS_GATEWAY_TEST_POSTGRES_DATA_URL and
 // CHRONOS_GATEWAY_TEST_POSTGRES_METADATA_URL (empty databases) to run it. It
 // also needs the chronos_core package for the embedded Python control.
@@ -65,7 +66,7 @@ struct Reply {
     Json body;
 };
 
-Reply post(std::uint16_t port, const std::string &target, const Json &body) {
+Reply send(http::verb method, std::uint16_t port, const std::string &target, const Json &body = Json::object()) {
     asio::io_context io;
     tcp::socket socket(io);
     // The server thread may not be listening yet.
@@ -77,7 +78,7 @@ Reply post(std::uint16_t port, const std::string &target, const Json &body) {
         socket.close();
         std::this_thread::sleep_for(50ms);
     }
-    http::request<http::string_body> outgoing(http::verb::post, target, 11);
+    http::request<http::string_body> outgoing(method, target, 11);
     outgoing.set(http::field::host, "127.0.0.1");
     outgoing.set(http::field::authorization, "Bearer controller-test");
     outgoing.set(http::field::content_type, "application/json");
@@ -88,6 +89,10 @@ Reply post(std::uint16_t port, const std::string &target, const Json &body) {
     http::response<http::string_body> incoming;
     http::read(socket, buffer, incoming);
     return {static_cast<unsigned>(incoming.result_int()), Json::parse(incoming.body(), nullptr, false)};
+}
+
+Reply post(std::uint16_t port, const std::string &target, const Json &body) {
+    return send(http::verb::post, port, target, body);
 }
 
 struct ConnectionDeleter {
@@ -303,6 +308,18 @@ int main() {
         runtime.note_branch_moved("shared", "main");
         runtime.end_branch_move("shared", "main");
         within(20s, "the transaction after a move", [&] { return starting.get(); });
+    }
+
+    // 6. The versioning workspace, open since the merges above, sees a table
+    // that a client creates later (client DDL runs on its own workspace).
+    {
+        branch("feature-late");
+        auto feature = connect(postgres_port, "worker", password, "feature-late");
+        run(feature.get(), "CREATE TABLE late_table (id TEXT PRIMARY KEY, v TEXT)");
+        run(feature.get(), "INSERT INTO late_table VALUES ('x', 'late')");
+        const auto diff = send(http::verb::get, control_port, base + "diff?left=main&right=feature-late");
+        check(diff.status == 200 && diff.body.dump().find("late_table") != std::string::npos,
+              "diff lists rows of a table created after the control workspace opened: " + diff.body.dump());
     }
 
     client.reset();  // the server stops only once its clients have left

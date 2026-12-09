@@ -1190,6 +1190,10 @@ class _SQLBranchBackend:
         ]
 
     def diff_tables(self) -> list[str]:
+        # Another connection of this process (the gateway's client DDL) or
+        # another process may have registered tables since this registry was
+        # read; a diff must not skip them.
+        self.tables = _parse_table_registry(self.db, self.name)
         return sorted(self.tables)
 
     def table_meta_for_branch(self, branch_id: str, table: str) -> _TableMeta:

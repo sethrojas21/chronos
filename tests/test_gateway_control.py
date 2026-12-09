@@ -592,3 +592,26 @@ def test_shared_structure_unique_is_enforced_per_branch_with_a_per_schema_index(
             session.upsert_rows("ws_a.agent-skill", [{"objectId": "3", "slug": "same"}])
     finally:
         control.close()
+
+
+def test_control_sees_a_table_that_client_ddl_created_after_it_opened(tmp_path: Path) -> None:
+    # Client DDL runs on its own open workspace, so the versioning workspace,
+    # opened earlier, must not keep an old list of tables for diff and merges.
+    control = _shared_control(tmp_path)
+    try:
+        call = partial(_call, control, workspace="shared")
+        assert call("list_branches")[0] == 200  # opens the versioning workspace first
+        assert call("apply_ddl", store="app", sql="CREATE TABLE notes (id INTEGER PRIMARY KEY, v TEXT)")[0] == 200
+        workspace = control._open(control._workspaces["shared"])
+        workspace.create_branch("agent")
+        workspace.stores["app"].checkout("agent").execute("INSERT INTO notes (id, v) VALUES (1, 'a')")
+        status, diff = call("diff", left="main", right="agent")
+        assert status == 200 and "notes" in json.dumps(diff), diff
+        status, preview = call("merge_atomic_preview", source="agent", target="main")
+        assert status == 200 and "notes" in json.dumps(preview), (status, preview)
+        applied = call("merge_atomic", source="agent", target="main", operation_id="op1",
+                       preview_token=preview.get("preview_token"))
+        assert applied[0] == 200, applied
+        assert workspace.stores["app"].checkout("main").query("SELECT v FROM notes") == [{"v": "a"}]
+    finally:
+        control.close()
